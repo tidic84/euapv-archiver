@@ -983,12 +983,7 @@ impl ArchiverApp {
                                 .text_color(p.sidebar_fg)
                                 .child("Agora"),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted_fg)
-                                .child("Tes cours à l'UAPV, année après année"),
-                        ),
+                        .child(div().text_xs().text_color(p.muted_fg).child("Tes cours à l'UAPV")),
                 ),
             )
             .child(nav("nav-archive", "Archive", Page::Archive, self.page == Page::Archive))
