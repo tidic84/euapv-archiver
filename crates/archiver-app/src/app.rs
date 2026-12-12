@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use archiver_core::archive::{load_manifest, mark_viewed, CourseManifest, FileEntry};
 use archiver_core::config::normalize_url;
+use archiver_core::mcp_server::{self, McpSettings};
 use archiver_core::moodle::{auth, Client, Course};
 use archiver_core::sync::{sync_courses, Progress, SyncReport};
 use archiver_core::timetable::{self, Event, Feed};
@@ -98,6 +99,17 @@ pub struct ArchiverApp {
     /// Panneau « Personnaliser » ouvert (matières, calendriers).
     tt_customize: bool,
 
+    // Serveur MCP
+    mcp_running: bool,
+    mcp_busy: bool,
+    /// Paramètres du serveur dépliés dans les Réglages.
+    mcp_edit: bool,
+    mcp_dir_input: Entity<InputState>,
+    mcp_python_input: Entity<InputState>,
+    mcp_dest_input: Entity<InputState>,
+    mcp_port_input: Entity<InputState>,
+    mcp_host_input: Entity<InputState>,
+
     // Réglages
     import_year_input: Entity<InputState>,
     busy: bool,
@@ -122,6 +134,20 @@ impl ArchiverApp {
         let year_input = cx.new(|cx| InputState::new(window, cx).default_value(current.clone()));
         let import_year_input = cx.new(|cx| InputState::new(window, cx).default_value(current));
         let tt_link_input = cx.new(|cx| InputState::new(window, cx).placeholder("Lien iCal (.ics ou webcal://)"));
+        let mcp = config.mcp.clone().unwrap_or_default();
+        let mcp_input = |window: &mut Window, cx: &mut Context<Self>, value: String, hint: &'static str| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(value))
+        };
+        let mcp_dir_input = mcp_input(
+            window,
+            cx,
+            mcp.server_dir.display().to_string(),
+            "Dossier du dépôt euapv-archiver (avec moodle_mcp.py)",
+        );
+        let mcp_python_input = mcp_input(window, cx, mcp.python.clone(), "Vide : la venv du dossier (.venv)");
+        let mcp_dest_input = mcp_input(window, cx, mcp.dest.display().to_string(), "Dossier des cours");
+        let mcp_port_input = mcp_input(window, cx, mcp.port.to_string(), "8765");
+        let mcp_host_input = mcp_input(window, cx, mcp.public_host.clone(), "mon-pc.mon-reseau.ts.net");
         // Les calendriers gardés s'affichent tout de suite, même hors ligne.
         let tt_feeds = timetable::load_cached(&config.timetable_links);
         let tt_events = timetable::merged_events(&tt_feeds);
@@ -168,6 +194,14 @@ impl ArchiverApp {
             tt_refreshed,
             tt_link_input,
             tt_customize: false,
+            mcp_running: mcp_server::is_running(mcp.port),
+            mcp_busy: false,
+            mcp_edit: false,
+            mcp_dir_input,
+            mcp_python_input,
+            mcp_dest_input,
+            mcp_port_input,
+            mcp_host_input,
             import_year_input,
             busy: false,
             _subscriptions: subscriptions,
@@ -182,6 +216,9 @@ impl ArchiverApp {
         if app.config.is_logged_in() && !app.config.check_due(now_unix()) {
             app.load_remote_courses(cx);
         }
+        if app.config.mcp.as_ref().is_some_and(|m| m.autostart) && !app.mcp_running {
+            app.mcp_start(cx);
+        }
         app.watch_for_news(cx);
         app
     }
@@ -195,6 +232,9 @@ impl ArchiverApp {
                     let now = now_unix();
                     if this.config.check_due(now) && !this.checking && !this.syncing && !this.login_busy {
                         this.check_news(false, cx);
+                    }
+                    if !this.mcp_busy {
+                        this.mcp_running = mcp_server::is_running(this.mcp_port());
                     }
                     if now - this.tt_refreshed >= timetable::REFRESH_INTERVAL_SECS {
                         this.refresh_timetable(cx);
@@ -679,6 +719,107 @@ impl ArchiverApp {
         if let Err(e) = self.config.save() {
             self.notify_err(format!("Réglage non enregistré : {e}"));
         }
+    }
+
+    // ------------------------------------------------------------------ serveur MCP
+
+    fn mcp_port(&self) -> u16 {
+        self.config.mcp.as_ref().map_or(mcp_server::DEFAULT_PORT, |m| m.port)
+    }
+
+    /// Lit les champs des Réglages et les enregistre ; `None` (avec un message) s'ils sont faux.
+    fn mcp_save(&mut self, cx: &mut Context<Self>) -> Option<McpSettings> {
+        let port = match Self::input_text(&self.mcp_port_input, cx).parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                self.notify_err("Port du serveur MCP invalide (un nombre, par exemple 8765).");
+                return None;
+            }
+        };
+        let server_dir = PathBuf::from(Self::input_text(&self.mcp_dir_input, cx));
+        if server_dir.as_os_str().is_empty() {
+            self.mcp_edit = true;
+            self.notify_err("Indique le dossier du serveur MCP (celui qui contient moodle_mcp.py).");
+            return None;
+        }
+        let dest = Self::input_text(&self.mcp_dest_input, cx);
+        let settings = McpSettings {
+            server_dir,
+            python: Self::input_text(&self.mcp_python_input, cx),
+            dest: if dest.is_empty() {
+                McpSettings::default().dest
+            } else {
+                PathBuf::from(dest)
+            },
+            port,
+            public_host: Self::input_text(&self.mcp_host_input, cx),
+            autostart: self.config.mcp.as_ref().is_some_and(|m| m.autostart),
+        };
+        if self.config.mcp.as_ref() != Some(&settings) {
+            self.config.mcp = Some(settings.clone());
+            if let Err(e) = self.config.save() {
+                self.notify_err(format!("Réglage non enregistré : {e}"));
+            }
+        }
+        Some(settings)
+    }
+
+    /// Démarre le serveur (ou le redémarre s'il tourne déjà), puis attend qu'il réponde.
+    fn mcp_start(&mut self, cx: &mut Context<Self>) {
+        let settings = if self.config.mcp.is_some() && !self.mcp_edit {
+            self.config.mcp.clone()
+        } else {
+            self.mcp_save(cx)
+        };
+        let Some(settings) = settings else { return };
+        let restart = self.mcp_running;
+        self.mcp_busy = true;
+        self.run_bg(
+            cx,
+            move || -> archiver_core::Result<bool> {
+                if restart {
+                    mcp_server::stop(settings.port)?;
+                }
+                mcp_server::start(&settings)?;
+                for _ in 0..60 {
+                    if mcp_server::is_running(settings.port) {
+                        return Ok(true);
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Ok(false)
+            },
+            move |this, result, _cx| {
+                this.mcp_busy = false;
+                this.mcp_running = mcp_server::is_running(this.mcp_port());
+                match result {
+                    Ok(true) => this.notify_ok(format!(
+                        "Serveur MCP {} sur le port {}.",
+                        if restart { "redémarré" } else { "démarré" },
+                        this.mcp_port()
+                    )),
+                    Ok(false) => this.notify_err("Le serveur MCP ne répond pas : regarde son journal."),
+                    Err(e) => this.notify_err(e.to_string()),
+                }
+            },
+        );
+    }
+
+    fn mcp_stop(&mut self, cx: &mut Context<Self>) {
+        let port = self.mcp_port();
+        self.mcp_busy = true;
+        self.run_bg(
+            cx,
+            move || mcp_server::stop(port),
+            |this, result, _cx| {
+                this.mcp_busy = false;
+                this.mcp_running = mcp_server::is_running(this.mcp_port());
+                match result {
+                    Ok(()) => this.notify_ok("Serveur MCP arrêté."),
+                    Err(e) => this.notify_err(e.to_string()),
+                }
+            },
+        );
     }
 
     // ------------------------------------------------------------------ import / export
@@ -2173,6 +2314,202 @@ impl ArchiverApp {
             .into_any_element()
     }
 
+    /// Carte « Serveur MCP » des Réglages : état, démarrer/arrêter, URL du connecteur ; les
+    /// paramètres se déplient à la demande.
+    fn render_mcp_settings(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let settings = self.config.mcp.clone();
+        let port = self.mcp_port();
+        let running = self.mcp_running;
+        let autostart = settings.as_ref().is_some_and(|m| m.autostart);
+        let status = if self.mcp_busy {
+            "…".to_string()
+        } else if running {
+            format!("En marche sur le port {port}")
+        } else {
+            "Arrêté".to_string()
+        };
+        let url = settings.as_ref().and_then(mcp_server::connector_url);
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            v_flex().gap_1p5().child(ui::label(p, label)).child(Input::new(input))
+        };
+        let pick = |id: &'static str, input: Entity<InputState>, title: &'static str| {
+            Button::new(id).label("Choisir…").ghost().xsmall().on_click(cx.listener(
+                move |_this, _: &ClickEvent, window, cx| {
+                    if let Some(dir) = rfd::FileDialog::new().set_title(title).pick_folder() {
+                        input.update(cx, |s, cx| s.set_value(dir.display().to_string(), window, cx));
+                    }
+                },
+            ))
+        };
+        let set_autostart = |on: bool| {
+            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                if this.mcp_save(cx).is_some() {
+                    if let Some(m) = this.config.mcp.as_mut() {
+                        m.autostart = on;
+                    }
+                    if let Err(e) = this.config.save() {
+                        this.notify_err(format!("Réglage non enregistré : {e}"));
+                    }
+                }
+                cx.notify();
+            })
+        };
+        let start_label = if running { "Redémarrer" } else { "Démarrer" };
+        ui::card(p)
+            .child(ui::card_header(
+                p,
+                "Serveur MCP (Claude)",
+                "Le connecteur qui donne à Claude tes cours et ton emploi du temps. Il tourne sur ce PC \
+                 (Tailscale Funnel le rend joignable) et continue si tu fermes l'appli.",
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(if running { p.success } else { p.muted_fg }),
+                    )
+                    .child(div().text_sm().text_color(p.fg).child(status))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("mcp-start")
+                            .label(start_label)
+                            .small()
+                            .outline()
+                            .loading(self.mcp_busy)
+                            .disabled(self.mcp_busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.mcp_start(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .when(running, |d| {
+                        d.child(
+                            Button::new("mcp-stop")
+                                .label("Arrêter")
+                                .small()
+                                .outline()
+                                .disabled(self.mcp_busy)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.mcp_stop(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(ui::muted(p, "Démarrer avec l'appli").text_xs())
+                    .child(
+                        Button::new("mcp-auto-on")
+                            .label("Oui")
+                            .xsmall()
+                            .outline()
+                            .selected(autostart)
+                            .on_click(set_autostart(true)),
+                    )
+                    .child(
+                        Button::new("mcp-auto-off")
+                            .label("Non")
+                            .xsmall()
+                            .outline()
+                            .selected(!autostart)
+                            .on_click(set_autostart(false)),
+                    )
+                    .child(div().flex_1())
+                    .when_some(url, |d, url| {
+                        d.child(
+                            Button::new("mcp-copy-url")
+                                .label("Copier l'URL du connecteur")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Elle contient le secret du serveur : ne la partage pas.")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                                    this.notify_ok("URL du connecteur copiée (garde-la pour toi).");
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("mcp-log")
+                            .label("Journal")
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
+                                cx.open_with_system(&mcp_server::log_path());
+                            })),
+                    )
+                    .child(
+                        Button::new("mcp-edit")
+                            .label(if self.mcp_edit {
+                                "Masquer les paramètres"
+                            } else {
+                                "Paramètres"
+                            })
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.mcp_edit = !this.mcp_edit;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(self.mcp_edit, |d| {
+                d.child(
+                    v_flex()
+                        .gap_3()
+                        .pt_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_end()
+                                .child(div().flex_1().child(field("Dossier du serveur", &self.mcp_dir_input)))
+                                .child(pick(
+                                    "mcp-pick-dir",
+                                    self.mcp_dir_input.clone(),
+                                    "Dossier du serveur MCP",
+                                )),
+                        )
+                        .child(field("Python", &self.mcp_python_input))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_end()
+                                .child(div().flex_1().child(field("Dossier des cours", &self.mcp_dest_input)))
+                                .child(pick("mcp-pick-dest", self.mcp_dest_input.clone(), "Dossier des cours")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(div().w(px(120.)).child(field("Port", &self.mcp_port_input)))
+                                .child(div().flex_1().child(field("Adresse Tailscale", &self.mcp_host_input))),
+                        )
+                        .child(
+                            h_flex().gap_2().child(
+                                Button::new("mcp-save")
+                                    .label("Enregistrer")
+                                    .small()
+                                    .primary()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    if this.mcp_save(cx).is_some() {
+                                        this.mcp_edit = false;
+                                        this.notify_ok(
+                                            "Paramètres du serveur MCP enregistrés (redémarre-le pour les appliquer).",
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_settings(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
         let dir = self.config.archive_dir();
         let dir_label = dir.display().to_string();
@@ -2273,6 +2610,7 @@ impl ArchiverApp {
                             ),
                     )
             })
+            .child(self.render_mcp_settings(p, cx))
             .child(
                 ui::card(p)
                     .child(ui::card_header(p, "Apparence", "Clair ou sombre."))

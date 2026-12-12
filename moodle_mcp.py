@@ -13,6 +13,8 @@ Outils exposés :
   list_files          fichiers déjà téléchargés
   read_file           texte d'un support (PDF, diapos, Word, pages, texte), par morceaux
   search_files        recherche d'un mot dans tous les supports
+  timetable           emploi du temps d'une semaine (celui de l'appli, matières masquées exclues)
+  upcoming_evaluations  évaluations (contrôles, examens, oraux) des prochains jours
 
 Accès protégé par un secret dans l'URL : https://<ton-pc>.ts.net/<secret>/mcp
 (Claude ne sait pas envoyer d'en-tête personnalisé pour un connecteur ; l'URL
@@ -29,12 +31,14 @@ import hmac
 import io
 import json
 import logging
+import os
 import re
 import secrets
 import sys
 import threading
 import time
 import unicodedata
+import urllib.request
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -64,7 +68,9 @@ mcp = MCPServer(
         "Accès aux cours Moodle de l'étudiant pour l'aider à réviser. "
         "Commence par list_files (ou sync_courses si rien n'est téléchargé), "
         "puis read_file pour lire un support. read_file renvoie le texte par morceaux : "
-        "continue avec next_offset si besoin. search_files retrouve une notion."),
+        "continue avec next_offset si besoin. search_files retrouve une notion. "
+        "timetable donne l'emploi du temps de la semaine et upcoming_evaluations les "
+        "prochaines évaluations, pour planifier les révisions."),
 )
 
 
@@ -380,6 +386,305 @@ def search_files(query: str, course: str | None = None, max_results: int = 20) -
     return "\n\n".join(hits)
 
 
+# --------------------------------------------------------------------------- emploi du temps
+#
+# Le même que dans l'appli Archiveur e-uapv : ses liens iCal, ses matières masquées et ses
+# calendriers gardés sur le disque (export HYPERPLANNING de edt.univ-avignon.fr). Du lundi au
+# vendredi, à l'heure de Paris.
+
+DAY = 86400
+TT_REFRESH = 3600
+MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
+          "septembre", "octobre", "novembre", "décembre"]
+WEEKDAYS = ["Lun.", "Mar.", "Mer.", "Jeu.", "Ven.", "Sam.", "Dim."]
+
+
+def app_config_dir():
+    """Dossier des réglages de l'appli (le même que dirs::config_dir() en Rust)."""
+    env = os.environ.get("EUAPV_ARCHIVER_CONFIG")
+    if env:
+        return Path(env).expanduser().parent
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "euapv-archiver"
+
+
+def app_config():
+    path = Path(os.environ["EUAPV_ARCHIVER_CONFIG"]).expanduser() if os.environ.get(
+        "EUAPV_ARCHIVER_CONFIG") else app_config_dir() / "config.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _fold(s):
+    s = unicodedata.normalize("NFD", s or "")
+    return "".join(c for c in s if unicodedata.category(c) != "Mn").lower().strip()
+
+
+def _days_from_civil(y, m, d):
+    y -= m <= 2
+    era = y // 400
+    yoe = y - era * 400
+    doy = (153 * (m - 3 if m > 2 else m + 9) + 2) // 5 + d - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _civil(secs):
+    t = time.gmtime(secs)
+    return t.tm_year, t.tm_mon, t.tm_mday
+
+
+def _weekday(secs):
+    return (secs // DAY + 3) % 7  # 0 = lundi
+
+
+def _last_sunday(y, m):
+    nxt = _days_from_civil(y + 1, 1, 1) if m == 12 else _days_from_civil(y, m + 1, 1)
+    last = (nxt - 1) * DAY
+    return last - ((_weekday(last) + 1) % 7) * DAY
+
+
+def paris_offset(utc):
+    """+2 h du dernier dimanche de mars au dernier dimanche d'octobre (1 h UTC), +1 h sinon."""
+    y = _civil(utc)[0]
+    return 7200 if _last_sunday(y, 3) + 3600 <= utc < _last_sunday(y, 10) + 3600 else 3600
+
+
+def to_paris(utc):
+    return utc + paris_offset(utc)
+
+
+def from_paris(wall):
+    return wall - paris_offset(wall - 3600)
+
+
+def parse_ics_time(value):
+    """Date iCal -> (instant UTC, journée entière ?). Sans « Z » : heure de Paris."""
+    v = (value or "").strip()
+    m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?", v)
+    if not m:
+        return None
+    y, mo, d = int(m[1]), int(m[2]), int(m[3])
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return None
+    day = _days_from_civil(y, mo, d) * DAY
+    if m[4] is None:
+        return from_paris(day), True
+    wall = day + int(m[4]) * 3600 + int(m[5]) * 60 + int(m[6] or 0)
+    return (wall if m[7] else from_paris(wall)), False
+
+
+def _ics_unescape(v):
+    return re.sub(r"\\([\;,nN])", lambda x: "\n" if x[1] in "nN" else x[1], v)
+
+
+def _field(desc, *keys):
+    for line in desc.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k = _fold(k)
+        if v.strip() and any(k.startswith(key[:-1]) if key.endswith("*") else k == key for key in keys):
+            return v.strip()
+    return ""
+
+
+def parse_ics(text):
+    """Les créneaux d'un calendrier iCal (export HYPERPLANNING de l'université)."""
+    if not text.lstrip("\ufeff").lstrip().startswith("BEGIN:VCALENDAR"):
+        raise ValueError("ce lien ne renvoie pas un calendrier iCal")
+    lines = re.sub(r"\r?\n[ \t]", "", text.lstrip("\ufeff")).splitlines()
+    events, props = [], None
+    for line in lines:
+        name, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key, _, params = name.partition(";")
+        key = key.upper()
+        if key == "BEGIN" and value.strip() == "VEVENT":
+            props = {}
+        elif key == "END" and value.strip() == "VEVENT" and props is not None:
+            ev = _build_event(props)
+            if ev:
+                events.append(ev)
+            props = None
+        elif props is not None and key not in props:
+            props[key] = (params.upper(), value)
+    return sorted(events, key=lambda e: (e["start"], e["end"]))
+
+
+def _build_event(props):
+    start = parse_ics_time(props.get("DTSTART", ("", ""))[1])
+    if not start:
+        return None
+    start, all_day = start
+    all_day = all_day or "VALUE=DATE" in props["DTSTART"][0] and "DATE-TIME" not in props["DTSTART"][0]
+    end = parse_ics_time(props.get("DTEND", ("", ""))[1])
+    end = end[0] if end and end[0] > start else start + (DAY if all_day else 3600)
+    text = {k: _ics_unescape(v[1]) for k, v in props.items()}
+    summary = text.get("SUMMARY", "").strip()
+    desc = text.get("DESCRIPTION", "")
+    subject = _field(desc, "matiere") or summary.split(" - ")[0].strip() or "Sans titre"
+    return {
+        "uid": text.get("UID", ""), "start": start, "end": end, "all_day": all_day,
+        "summary": summary, "subject": subject, "kind": _field(desc, "type"),
+        "group": _field(desc, "td", "groupe", "groupes"), "teacher": _field(desc, "enseignant*"),
+        "room": _field(desc, "salle", "salles") or text.get("LOCATION", "").strip(),
+        "memo": _field(desc, "memo"),
+    }
+
+
+def is_evaluation(ev):
+    return any(_fold(ev["kind"]).startswith(w) for w in ("eval", "exam", "partiel", "controle"))
+
+
+def _fetch_ics(link):
+    link = link.strip()
+    if link.startswith("file://"):
+        from urllib.parse import urlparse, unquote
+        path = unquote(urlparse(link).path)
+        return Path(path.lstrip("/") if re.match(r"/[A-Za-z]:", path) else path).read_text(encoding="utf-8")
+    if Path(link).is_file():
+        return Path(link).read_text(encoding="utf-8")
+    url = "https://" + link[len("webcal://"):] if link.startswith("webcal://") else link
+    req = urllib.request.Request(url, headers={"User-Agent": "euapv-archiver-mcp"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _cache_file(link):
+    return app_config_dir() / "emploi-du-temps" / (hashlib.sha256(link.strip().encode()).hexdigest()[:16] + ".ics")
+
+
+def timetable_events():
+    """Créneaux de tous les calendriers de l'appli, en semaine, sans les matières masquées.
+
+    Un calendrier gardé depuis plus d'une heure est retéléchargé (en cas d'échec, l'ancienne
+    version sert). Renvoie (créneaux, avertissements).
+    """
+    cfg = app_config()
+    links = cfg.get("timetable_links") or []
+    if not links:
+        raise RuntimeError("Aucun emploi du temps : colle ton lien iCal dans l'appli "
+                           "Archiveur e-uapv (page Emploi du temps).")
+    hidden = set(cfg.get("timetable_hidden") or [])
+    events, warnings = [], []
+    for link in links:
+        cache = _cache_file(link)
+        text = None
+        if not cache.exists() or time.time() - cache.stat().st_mtime > TT_REFRESH:
+            try:
+                fresh = _fetch_ics(link)
+                parse_ics(fresh)
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(fresh, encoding="utf-8")
+                text = fresh
+            except Exception as e:
+                warnings.append(f"calendrier non mis à jour ({e})")
+        if text is None and cache.exists():
+            text = cache.read_text(encoding="utf-8")
+        if text:
+            for ev in parse_ics(text):
+                dup = any((x["start"], x["end"]) == (ev["start"], ev["end"]) and
+                          ((ev["uid"] and x["uid"] == ev["uid"]) or x["summary"] == ev["summary"])
+                          for x in events)
+                if not dup:
+                    events.append(ev)
+    _complete_subjects(events, cfg)
+    events = [e for e in events if (e["all_day"] or _weekday(to_paris(e["start"])) < 5)
+              and _fold(e["subject"]) not in hidden]
+    return sorted(events, key=lambda e: (e["start"], e["end"])), warnings
+
+
+def _complete_subjects(events, cfg):
+    """L'export coupe les noms à 30 caractères : complétés avec les cours de l'archive."""
+    root = Path(cfg.get("archive_dir") or Path.home() / "Documents" / "Archive e-uapv").expanduser()
+    known = []
+    for manifest in root.glob("*/*/_archive.json"):
+        try:
+            known.append(json.loads(manifest.read_text(encoding="utf-8")).get("fullname", ""))
+        except (OSError, ValueError):
+            pass
+    for e in events:
+        if len(e["subject"]) < 28:
+            continue
+        start = _fold(e["subject"])
+        found = [n for n in known if _fold(n).startswith(start)]
+        if len(found) == 1:
+            full = found[0].split(" (")[0].strip()
+            if len(full) > len(e["subject"].strip()):
+                e["subject"] = full
+
+
+def _hm(wall):
+    s = wall % DAY
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}"
+
+
+def _day_label(wall):
+    y, m, d = _civil(wall)
+    return f"{WEEKDAYS[_weekday(wall)]} {d:02d}/{m:02d}"
+
+
+def _event_line(e):
+    when = "journée" if e["all_day"] else f"{_hm(to_paris(e['start']))}-{_hm(to_paris(e['end']))}"
+    flag = "[ÉVALUATION] " if is_evaluation(e) else ""
+    kind = "" if is_evaluation(e) else e["kind"]
+    extra = " · ".join(x for x in (kind, e["room"], e["group"], e["teacher"], e["memo"]) if x)
+    return f"  {when}  {flag}{e['subject']}" + (f"  ({extra})" if extra else "")
+
+
+@mcp.tool(annotations=READ)
+def timetable(week: int = 0) -> str:
+    """Emploi du temps d'une semaine, du lundi au vendredi, à l'heure de Paris.
+
+    week : 0 = cette semaine, 1 = la suivante, -1 = la précédente…
+    Ce sont les cours de l'appli Archiveur e-uapv (matières masquées exclues). Les
+    évaluations (contrôles, examens, oraux) sont marquées [ÉVALUATION].
+    """
+    events, warnings = timetable_events()
+    wall = to_paris(int(time.time()))
+    monday = wall - wall % DAY - _weekday(wall) * DAY + int(week) * 7 * DAY
+    (y1, m1, d1), (y2, m2, d2) = _civil(monday), _civil(monday + 4 * DAY)
+    title = f"{d1} {MONTHS[m1 - 1]} – {d2} {MONTHS[m2 - 1]} {y2}" if (y1, m1) != (y2, m2) \
+        else f"{d1} – {d2} {MONTHS[m1 - 1]} {y1}"
+    out, evals = [], 0
+    for i in range(5):
+        day = monday + i * DAY
+        todays = [e for e in events if (to_paris(e["start"]) < day + DAY and to_paris(e["end"]) > day)
+                  if e["all_day"]] + \
+                 [e for e in events if not e["all_day"] and day <= to_paris(e["start"]) < day + DAY]
+        evals += sum(1 for e in todays if is_evaluation(e))
+        out.append(_day_label(day))
+        out.extend(_event_line(e) for e in todays) if todays else out.append("  (rien)")
+    head = f"Semaine du {title}" + (f" — {evals} évaluation(s)" if evals else "")
+    notes = [f"! {w}" for w in warnings]
+    return "\n".join([head, *notes, "", *out])
+
+
+@mcp.tool(annotations=READ)
+def upcoming_evaluations(days: int = 30) -> str:
+    """Évaluations (contrôles, examens, oraux, QCM…) des `days` prochains jours, avec date,
+    horaire, salle et mémo, pour planifier les révisions.
+    """
+    events, warnings = timetable_events()
+    now = int(time.time())
+    horizon = now + max(1, min(int(days), 365)) * DAY
+    found = [e for e in events if is_evaluation(e) and e["end"] > now and e["start"] < horizon]
+    notes = [f"! {w}" for w in warnings]
+    if not found:
+        return "\n".join([*notes, f"Aucune évaluation dans les {days} prochains jours."])
+    lines = [f"{_day_label(to_paris(e['start']))}{_event_line(e)}" for e in found]
+    return "\n".join([*notes, f"{len(found)} évaluation(s) dans les {days} prochains jours :", *lines])
+
+
 # --------------------------------------------------------------------------- HTTP + secret
 
 class SecretPath:
@@ -443,7 +748,15 @@ def main():
     ROOT.mkdir(parents=True, exist_ok=True)
     secret = get_secret(args.new_secret)
 
+    import atexit
     import uvicorn
+    pid_file = app_config_dir() / "mcp.pid"
+    try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(json.dumps({"pid": os.getpid(), "port": args.port}), encoding="utf-8")
+        atexit.register(lambda: pid_file.unlink(missing_ok=True))
+    except OSError:
+        pass
     print(f"Dossier des cours : {ROOT}")
     print("URL du connecteur à coller dans Claude (garde-la secrète) :")
     print(f"  https://{args.public_host}/{secret}/mcp\n")

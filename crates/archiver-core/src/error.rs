@@ -18,6 +18,8 @@ pub enum Error {
     Archive(String),
     #[error("Emploi du temps : {0}")]
     Timetable(String),
+    #[error("Serveur MCP : {0}")]
+    Mcp(String),
     #[error("Annulé")]
     Cancelled,
 }

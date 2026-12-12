@@ -229,6 +229,17 @@ via `mod_assign` quand ils ne sont pas joints à l'activité, quiz.
 `read_file` (texte des PDF, pptx, docx, odt/odp, pages, code) et `search_files`.
 Il ne fait que lire sur Moodle.
 
+Il donne aussi ton emploi du temps, celui de l'appli (mêmes liens iCal, matières masquées
+exclues, du lundi au vendredi) : `timetable` (une semaine, `week` = 0 pour celle-ci,
+1 pour la suivante…) et `upcoming_evaluations` (les contrôles, examens et oraux des
+prochains jours), pour planifier les révisions avec Claude.
+
+**Depuis l'appli** : Réglages > Serveur MCP. Indique le dossier de ce dépôt (avec sa
+`.venv`), le dossier des cours, le port et ton adresse Tailscale, puis **Démarrer**.
+L'appli le lance en arrière-plan (il continue si tu la fermes), l'arrête, le redémarre,
+peut le démarrer avec elle, et copie l'URL du connecteur. Sa sortie va dans `mcp.log`,
+à côté des réglages de l'appli.
+
 Claude appelle les connecteurs depuis les serveurs d'Anthropic, pas depuis ton
 réseau Tailscale : le serveur doit donc être joignable en HTTPS public, ce que fait
 **Tailscale Funnel**. L'accès est protégé par un secret de 43 caractères dans l'URL.

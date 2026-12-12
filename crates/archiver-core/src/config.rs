@@ -37,6 +37,9 @@ pub struct Config {
     /// Matières masquées de l'emploi du temps (nom sans accents ni majuscules).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timetable_hidden: Vec<String>,
+    /// Serveur MCP (connecteur Claude) piloté depuis l'appli.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<crate::mcp_server::McpSettings>,
 }
 
 impl Config {
