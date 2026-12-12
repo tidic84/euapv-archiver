@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use archiver_core::archive::{load_manifest, mark_viewed, CourseManifest, FileEntry};
 use archiver_core::config::normalize_url;
+use archiver_core::mail::{self, creds, Account, Folder, MailMessage, MailSettings, MailSummary};
 use archiver_core::mcp_server::{self, McpSettings};
 use archiver_core::moodle::{auth, Client, Course};
 use archiver_core::sync::{sync_courses, Progress, SyncReport};
@@ -29,6 +30,7 @@ use crate::ui::{self, Pal};
 enum Page {
     Archive,
     Timetable,
+    Mail,
     Sync,
     Settings,
 }
@@ -110,6 +112,22 @@ pub struct ArchiverApp {
     mcp_port_input: Entity<InputState>,
     mcp_host_input: Entity<InputState>,
 
+    // Messagerie
+    /// Mot de passe de la messagerie (gardé par Windows ou tapé à l'ouverture), en mémoire.
+    mail_password: Option<String>,
+    mail_folders: Vec<Folder>,
+    mail_folder: String,
+    mail_list: Vec<MailSummary>,
+    mail_open: Option<MailMessage>,
+    mail_loading: bool,
+    mail_error: Option<String>,
+    mail_unseen: u32,
+    mail_checked: i64,
+    /// Choix du formulaire de connexion : garder le mot de passe (chiffré par Windows).
+    mail_remember: bool,
+    mail_user_input: Entity<InputState>,
+    mail_pass_input: Entity<InputState>,
+
     // Réglages
     import_year_input: Entity<InputState>,
     busy: bool,
@@ -148,6 +166,20 @@ impl ArchiverApp {
         let mcp_dest_input = mcp_input(window, cx, mcp.dest.display().to_string(), "Dossier des cours");
         let mcp_port_input = mcp_input(window, cx, mcp.port.to_string(), "8765");
         let mcp_host_input = mcp_input(window, cx, mcp.public_host.clone(), "mon-pc.mon-reseau.ts.net");
+        let mail_user_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Identifiant ENT")
+                .default_value(config.mail.as_ref().map(|m| m.user.clone()).unwrap_or_default())
+        });
+        let mail_pass_input = cx.new(|cx| InputState::new(window, cx).placeholder("Mot de passe ENT").masked(true));
+        // Mot de passe gardé par Windows : la messagerie est prête dès le lancement.
+        let mail_password = config
+            .mail
+            .as_ref()
+            .filter(|m| m.remember)
+            .and_then(|m| creds::load().filter(|(user, _)| *user == m.user))
+            .map(|(_, password)| password);
+        let mail_remember = config.mail.as_ref().map_or(creds::supported(), |m| m.remember);
         // Les calendriers gardés s'affichent tout de suite, même hors ligne.
         let tt_feeds = timetable::load_cached(&config.timetable_links);
         let tt_events = timetable::merged_events(&tt_feeds);
@@ -202,6 +234,18 @@ impl ArchiverApp {
             mcp_dest_input,
             mcp_port_input,
             mcp_host_input,
+            mail_password,
+            mail_folders: Vec::new(),
+            mail_folder: "INBOX".into(),
+            mail_list: Vec::new(),
+            mail_open: None,
+            mail_loading: false,
+            mail_error: None,
+            mail_unseen: 0,
+            mail_checked: 0,
+            mail_remember,
+            mail_user_input,
+            mail_pass_input,
             import_year_input,
             busy: false,
             _subscriptions: subscriptions,
@@ -232,6 +276,12 @@ impl ArchiverApp {
                     let now = now_unix();
                     if this.config.check_due(now) && !this.checking && !this.syncing && !this.login_busy {
                         this.check_news(false, cx);
+                    }
+                    if this.mail_password.is_some()
+                        && !this.mail_loading
+                        && now - this.mail_checked >= mail::CHECK_INTERVAL_SECS
+                    {
+                        this.mail_check_new(cx);
                     }
                     if !this.mcp_busy {
                         this.mcp_running = mcp_server::is_running(this.mcp_port());
@@ -721,6 +771,179 @@ impl ArchiverApp {
         }
     }
 
+    // ------------------------------------------------------------------ messagerie
+
+    fn mail_account(&self) -> Option<Account> {
+        Some(Account::new(self.config.mail.clone()?, self.mail_password.clone()?))
+    }
+
+    /// Texte d'une erreur de la messagerie ; un mot de passe refusé l'oublie (il a changé ?).
+    fn mail_failed(&mut self, e: archiver_core::Error) {
+        self.mail_error = Some(match e {
+            archiver_core::Error::MailLogin(msg) => {
+                self.mail_password = None;
+                format!(
+                    "Connexion refusée par la messagerie de la fac ({msg}). Vérifie ton identifiant ENT et ton \
+                     mot de passe ; s'ils sont bons, l'accès IMAP de ta boîte est peut-être fermé (à demander \
+                     à la DSI)."
+                )
+            }
+            other => format!("Messagerie injoignable : {other}"),
+        });
+    }
+
+    /// Teste les identifiants tapés ; s'ils sont bons, garde le mot de passe selon le mode choisi.
+    fn mail_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let user = Self::input_text(&self.mail_user_input, cx);
+        let password = self.mail_pass_input.read(cx).value().to_string();
+        if user.is_empty() || password.is_empty() {
+            self.mail_error = Some("Indique ton identifiant ENT et ton mot de passe.".into());
+            return;
+        }
+        // Le mot de passe ne reste pas dans le champ.
+        self.mail_pass_input.update(cx, |s, cx| s.set_value("", window, cx));
+        let remember = self.mail_remember && creds::supported();
+        let mut settings = MailSettings::new(user, remember);
+        if let Some(old) = &self.config.mail {
+            settings.host = old.host.clone();
+            settings.port = old.port;
+        }
+        self.mail_loading = true;
+        self.mail_error = None;
+        self.run_bg(
+            cx,
+            move || -> archiver_core::Result<(Account, u32)> {
+                let account = Account::new(settings, password);
+                let unseen = account.check()?;
+                if remember {
+                    creds::save(&account.settings.user, account.password())?;
+                } else {
+                    creds::delete();
+                }
+                Ok((account, unseen))
+            },
+            |this, result, cx| {
+                this.mail_loading = false;
+                match result {
+                    Ok((account, unseen)) => {
+                        this.config.mail = Some(account.settings.clone());
+                        if let Err(e) = this.config.save() {
+                            this.notify_err(format!("Réglage non enregistré : {e}"));
+                        }
+                        this.mail_password = Some(account.password().to_string());
+                        this.mail_unseen = unseen;
+                        this.mail_checked = now_unix();
+                        this.notify_ok(format!(
+                            "Connecté à ta messagerie : {}.",
+                            plural(unseen as usize, "mail non lu", "mails non lus")
+                        ));
+                        this.mail_refresh(cx);
+                    }
+                    Err(e) => this.mail_failed(e),
+                }
+            },
+        );
+    }
+
+    /// Recharge les dossiers et les derniers messages du dossier affiché.
+    fn mail_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.mail_account() else { return };
+        if self.mail_loading {
+            return;
+        }
+        let folder = self.mail_folder.clone();
+        self.mail_loading = true;
+        self.run_bg(
+            cx,
+            move || account.overview(&folder, 60),
+            |this, result, _cx| {
+                this.mail_loading = false;
+                this.mail_checked = now_unix();
+                match result {
+                    Ok(o) => {
+                        this.mail_folders = o.folders;
+                        this.mail_list = o.messages;
+                        this.mail_unseen = o.unseen;
+                        this.mail_error = None;
+                    }
+                    Err(e) => this.mail_failed(e),
+                }
+            },
+        );
+    }
+
+    /// Toutes les 5 minutes : de nouveaux mails non lus ? On le dit, et la liste se met à jour.
+    fn mail_check_new(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.mail_account() else { return };
+        self.mail_checked = now_unix();
+        self.mail_loading = true;
+        let before = self.mail_unseen;
+        self.run_bg(
+            cx,
+            move || account.check(),
+            move |this, result, cx| {
+                this.mail_loading = false;
+                match result {
+                    Ok(unseen) => {
+                        this.mail_unseen = unseen;
+                        if unseen > before {
+                            let n = (unseen - before) as usize;
+                            this.notify_ok(format!(
+                                "{} dans ta boîte de la fac.",
+                                plural(n, "nouveau mail", "nouveaux mails")
+                            ));
+                            if this.page == Page::Mail {
+                                this.mail_refresh(cx);
+                            }
+                        }
+                    }
+                    Err(e) => this.mail_failed(e),
+                }
+            },
+        );
+    }
+
+    fn mail_open_message(&mut self, uid: u32, cx: &mut Context<Self>) {
+        let Some(account) = self.mail_account() else { return };
+        let folder = self.mail_folder.clone();
+        self.mail_loading = true;
+        self.run_bg(
+            cx,
+            move || account.read(&folder, uid),
+            move |this, result, _cx| {
+                this.mail_loading = false;
+                match result {
+                    Ok(message) => {
+                        if let Some(m) = this.mail_list.iter_mut().find(|m| m.uid == uid) {
+                            if !m.seen && this.mail_folder == "INBOX" {
+                                this.mail_unseen = this.mail_unseen.saturating_sub(1);
+                            }
+                            m.seen = true;
+                        }
+                        this.mail_open = Some(message);
+                    }
+                    Err(e) => this.mail_failed(e),
+                }
+            },
+        );
+    }
+
+    /// Oublie la messagerie : mot de passe effacé de Windows et de la mémoire.
+    fn mail_logout(&mut self) {
+        creds::delete();
+        self.config.mail = None;
+        if let Err(e) = self.config.save() {
+            self.notify_err(format!("Réglage non enregistré : {e}"));
+        }
+        self.mail_password = None;
+        self.mail_folders.clear();
+        self.mail_list.clear();
+        self.mail_open = None;
+        self.mail_unseen = 0;
+        self.mail_error = None;
+        self.notify_ok("Déconnecté de la messagerie : le mot de passe est oublié.");
+    }
+
     // ------------------------------------------------------------------ serveur MCP
 
     fn mcp_port(&self) -> u16 {
@@ -917,6 +1140,7 @@ impl ArchiverApp {
     // ------------------------------------------------------------------ rendu
 
     fn render_sidebar(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let mail_nav = self.render_mail_nav(p, cx);
         let nav = |id: &'static str, text: &'static str, page: Page, active: bool| {
             div()
                 .id(id)
@@ -999,6 +1223,7 @@ impl ArchiverApp {
                 Page::Timetable,
                 self.page == Page::Timetable,
             ))
+            .child(mail_nav)
             .child(nav("nav-sync", "Synchroniser", Page::Sync, self.page == Page::Sync))
             .child(nav(
                 "nav-settings",
@@ -1084,6 +1309,7 @@ impl ArchiverApp {
             },
             Page::Sync => "Synchroniser depuis Moodle".into(),
             Page::Timetable => "Emploi du temps".into(),
+            Page::Mail => "Mails".into(),
             Page::Settings => "Réglages".into(),
         };
         let busy = self.busy || self.syncing;
@@ -2314,6 +2540,348 @@ impl ArchiverApp {
             .into_any_element()
     }
 
+    /// « Mails » dans la barre latérale, avec le nombre de non lus.
+    fn render_mail_nav(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.page == Page::Mail;
+        h_flex()
+            .id("nav-mail")
+            .px_3()
+            .py_2()
+            .gap_2()
+            .rounded(p.radius)
+            .text_sm()
+            .cursor_pointer()
+            .text_color(p.sidebar_fg)
+            .when(active, |d| d.bg(p.sidebar_accent).font_weight(FontWeight::MEDIUM))
+            .hover(|s| s.bg(p.sidebar_accent))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Mail;
+                if this.mail_list.is_empty() && this.mail_error.is_none() {
+                    this.mail_refresh(cx);
+                }
+                cx.notify();
+            }))
+            .child(div().flex_1().child("Mails"))
+            .when(self.mail_unseen > 0, |d| {
+                d.child(ui::badge_new(p, self.mail_unseen.to_string()))
+            })
+            .into_any_element()
+    }
+
+    fn render_mail(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        if self.mail_account().is_none() {
+            return self.render_mail_login(p, cx);
+        }
+        if let Some(m) = &self.mail_open {
+            return self.render_mail_message(p, m, cx);
+        }
+        let folder_label = |name: &str| {
+            self.mail_folders
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.label.clone())
+                .unwrap_or_else(|| "Boîte de réception".into())
+        };
+        let chips = self.mail_folders.iter().enumerate().map(|(ix, f)| {
+            let active = f.name == self.mail_folder;
+            let name = f.name.clone();
+            div()
+                .id(("mail-folder", ix))
+                .px_3()
+                .py_1()
+                .rounded(p.radius)
+                .text_sm()
+                .cursor_pointer()
+                .text_color(if active { p.fg } else { p.muted_fg })
+                .when(active, |d| d.bg(p.bg).shadow_sm().font_weight(FontWeight::MEDIUM))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mail_folder = name.clone();
+                    this.mail_list.clear();
+                    this.mail_refresh(cx);
+                    cx.notify();
+                }))
+                .child(f.label.clone())
+        });
+        let rows = self.mail_list.iter().enumerate().map(|(ix, m)| {
+            let uid = m.uid;
+            let unread = !m.seen;
+            h_flex()
+                .id(("mail", ix))
+                .w_full()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(p.radius)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.accent))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mail_open_message(uid, cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(7.))
+                        .rounded_full()
+                        .when(unread, |d| d.bg(p.primary)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(190.))
+                        .text_sm()
+                        .truncate()
+                        .text_color(p.fg)
+                        .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(if m.from.is_empty() {
+                            "—".to_string()
+                        } else {
+                            m.from.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .truncate()
+                        .text_color(if unread { p.fg } else { p.muted_fg })
+                        .child(m.subject.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(p.muted_fg)
+                        .child(mail_date(m.date)),
+                )
+        });
+        let status = if self.mail_loading {
+            "Chargement…".to_string()
+        } else {
+            format!("Vérifié {}", ago(self.mail_checked))
+        };
+        let user = self.config.mail.as_ref().map(|m| m.user.clone()).unwrap_or_default();
+        v_flex()
+            .gap_4()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .p_1()
+                            .gap_1()
+                            .rounded(p.radius_lg)
+                            .bg(p.muted)
+                            .children(chips),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::muted(p, status).text_xs())
+                    .child(
+                        Button::new("mail-refresh")
+                            .label("Actualiser")
+                            .ghost()
+                            .small()
+                            .loading(self.mail_loading)
+                            .disabled(self.mail_loading)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.mail_refresh(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("mail-logout")
+                            .label("Se déconnecter")
+                            .ghost()
+                            .small()
+                            .tooltip(format!("{user} : oublie le mot de passe sur ce PC"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.mail_logout();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(self.mail_error.clone(), |d, e| d.child(ui::banner(p, e, true)))
+            .child(
+                ui::card(p)
+                    .gap_0p5()
+                    .p_2()
+                    .child(
+                        ui::label(
+                            p,
+                            format!(
+                                "{} · {}",
+                                folder_label(&self.mail_folder),
+                                plural(self.mail_list.len(), "message", "messages")
+                            ),
+                        )
+                        .px_3()
+                        .py_1(),
+                    )
+                    .when(self.mail_list.is_empty() && !self.mail_loading, |d| {
+                        d.child(ui::muted(p, "Aucun mail dans ce dossier.").px_3().py_2())
+                    })
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    fn render_mail_message(&self, p: Pal, m: &MailMessage, cx: &mut Context<Self>) -> AnyElement {
+        let back = self
+            .mail_folders
+            .iter()
+            .find(|f| f.name == self.mail_folder)
+            .map(|f| f.label.clone())
+            .unwrap_or_else(|| "Boîte de réception".into());
+        v_flex()
+            .gap_4()
+            .max_w(px(860.))
+            .child(
+                h_flex().child(
+                    Button::new("mail-back")
+                        .label(format!("← {back}"))
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.mail_open = None;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                ui::card(p)
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.fg)
+                            .child(m.subject.clone()),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(ui::muted(p, format!("De : {}", m.from)).text_xs())
+                            .when(!m.to.is_empty(), |d| {
+                                d.child(ui::muted(p, format!("À : {}", m.to)).text_xs())
+                            })
+                            .child(ui::muted(p, format!("Le {}", mail_date_long(m.date))).text_xs()),
+                    )
+                    .when(!m.attachments.is_empty(), |d| {
+                        d.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(m.attachments.iter().map(|a| ui::badge(p, format!("📎 {a}")))),
+                        )
+                    })
+                    .child(div().h(px(1.)).w_full().bg(p.border))
+                    .child(div().text_sm().text_color(p.fg).child(if m.body.is_empty() {
+                        "(message vide)".to_string()
+                    } else {
+                        m.body.clone()
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Connexion à la messagerie : identifiant et mot de passe ENT, et ce qu'on fait du mot de
+    /// passe (gardé chiffré par Windows, ou redemandé à chaque ouverture).
+    fn render_mail_login(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let locked = self.config.mail.is_some();
+        let remember = self.mail_remember && creds::supported();
+        let mode = |id: &'static str, label: &'static str, on: bool, selected: bool| {
+            Button::new(id)
+                .label(label)
+                .small()
+                .outline()
+                .selected(selected)
+                .disabled(on && !creds::supported())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mail_remember = on;
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .gap_5()
+            .max_w(px(760.))
+            .child(
+                ui::card(p)
+                    .child(ui::card_header(
+                        p,
+                        if locked { "Déverrouiller ta messagerie" } else { "Messagerie de la fac" },
+                        "Ta boîte Partage de l'université, avec ton identifiant et ton mot de passe ENT (les mêmes \
+                         que pour Moodle). Agora ne fait que lire : ouvrir un mail le marque comme lu.",
+                    ))
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(ui::label(p, "Identifiant ENT"))
+                            .child(Input::new(&self.mail_user_input)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(ui::label(p, "Mot de passe"))
+                            .child(Input::new(&self.mail_pass_input)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(ui::label(p, "Le mot de passe"))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(mode("mail-remember", "Le garder (chiffré par Windows)", true, remember))
+                                    .child(mode("mail-session", "Le demander à chaque ouverture", false, !remember)),
+                            )
+                            .child(
+                                ui::muted(
+                                    p,
+                                    if remember {
+                                        "Gardé chiffré dans le Gestionnaire d'identification de Windows, jamais dans un \
+                                         fichier. Les nouveaux mails sont signalés dès le lancement, et Claude peut les \
+                                         lire par le serveur MCP."
+                                    } else {
+                                        "Gardé en mémoire tant qu'Agora est ouvert, puis oublié : à retaper à la \
+                                         prochaine ouverture. Pas d'accès par Claude (MCP)."
+                                    },
+                                )
+                                .text_xs(),
+                            ),
+                    )
+                    .when_some(self.mail_error.clone(), |d, e| d.child(ui::banner(p, e, true)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("mail-login")
+                                    .label(if self.mail_loading { "Connexion…" } else { "Se connecter" })
+                                    .primary()
+                                    .loading(self.mail_loading)
+                                    .disabled(self.mail_loading)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.mail_login(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(locked, |d| {
+                                d.child(
+                                    Button::new("mail-forget")
+                                        .label("Oublier ce compte")
+                                        .ghost()
+                                        .small()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.mail_logout();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Carte « Serveur MCP » des Réglages : état, démarrer/arrêter, URL du connecteur ; les
     /// paramètres se déplient à la demande.
     fn render_mcp_settings(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
@@ -2769,6 +3337,29 @@ fn event_block(
         )
 }
 
+/// Date d'un mail dans une liste : l'heure si c'est aujourd'hui, sinon la date.
+fn mail_date(t: i64) -> String {
+    if t <= 0 {
+        return String::new();
+    }
+    let wall = timetable::to_paris(t);
+    let today = timetable::to_paris(now_unix());
+    if wall.div_euclid(86_400) == today.div_euclid(86_400) {
+        timetable::format_hm(wall)
+    } else {
+        format_date(wall)
+    }
+}
+
+/// « 14/12/2026 à 10:00 ».
+fn mail_date_long(t: i64) -> String {
+    if t <= 0 {
+        return "—".into();
+    }
+    let wall = timetable::to_paris(t);
+    format!("{} à {}", format_date(wall), timetable::format_hm(wall))
+}
+
 /// « 1 nouveau », « 3 nouveaux ».
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n > 1 { many } else { one })
@@ -2823,6 +3414,7 @@ impl Render for ArchiverApp {
             Page::Archive => self.render_archive(p, cx),
             Page::Sync => self.render_sync(p, cx),
             Page::Timetable => self.render_timetable(p, cx),
+            Page::Mail => self.render_mail(p, cx),
             Page::Settings => self.render_settings(p, cx),
         };
 

@@ -9,6 +9,7 @@
 //!   récupère que les fichiers nouveaux ou modifiés.
 //! - [`timetable`] : emploi du temps depuis un ou plusieurs liens iCal, matières masquables.
 //! - [`mcp_server`] : le serveur MCP (connecteur Claude) démarré et arrêté depuis l'appli.
+//! - [`mail`] : la messagerie de la fac (Partage), lue en IMAP avec les identifiants ENT.
 //!
 //! Le cœur ne dépend d'aucune interface : l'appli GPUI et le petit outil en ligne de commande
 //! `euapv-cli` s'appuient tous les deux dessus.
@@ -16,6 +17,7 @@
 pub mod archive;
 pub mod config;
 pub mod error;
+pub mod mail;
 pub mod mcp_server;
 pub mod moodle;
 pub mod sync;

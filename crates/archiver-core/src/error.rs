@@ -20,6 +20,11 @@ pub enum Error {
     Timetable(String),
     #[error("Serveur MCP : {0}")]
     Mcp(String),
+    #[error("Messagerie : {0}")]
+    Mail(String),
+    /// Identifiant ou mot de passe refusés par la messagerie (texte du serveur).
+    #[error("connexion refusée par la messagerie ({0})")]
+    MailLogin(String),
     #[error("Annulé")]
     Cancelled,
 }

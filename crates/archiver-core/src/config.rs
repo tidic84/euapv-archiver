@@ -40,6 +40,9 @@ pub struct Config {
     /// Serveur MCP (connecteur Claude) piloté depuis l'appli.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<crate::mcp_server::McpSettings>,
+    /// Messagerie de la fac (le mot de passe n'est jamais ici).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<crate::mail::MailSettings>,
 }
 
 impl Config {

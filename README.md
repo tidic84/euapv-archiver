@@ -29,6 +29,11 @@ C'est la première brique d'un futur ENT personnel (cours par année, emploi du 
   **Personnaliser** permet de décocher ce que tu ne suis pas
   (options non choisies, cours déjà validés…). Tu peux ajouter plusieurs liens, par exemple
   celui d'une autre promo si tu redoubles, et n'y garder que tes cours.
+- **Mails** : ta boîte de la fac (Partage), avec ton identifiant et ton mot de passe ENT.
+  Dossiers, messages, pièces jointes listées ; les nouveaux mails sont signalés (vérification
+  toutes les 5 minutes, nombre de non lus dans la barre latérale). Le mot de passe n'est jamais
+  écrit dans un fichier : au choix, il est gardé chiffré par Windows (Gestionnaire
+  d'identification), ou demandé à chaque ouverture et oublié à la fermeture.
 - **Parcourir** : les années dans la barre latérale, une fiche par cours, les fichiers
   rangés par section. Un clic ouvre le fichier avec l'appli du système.
 - **Exporter** : toute l'archive, une année ou un seul cours, dans un fichier `.euapv`.
@@ -238,6 +243,10 @@ Il donne aussi ton emploi du temps, celui de l'appli (mêmes liens iCal, matièr
 exclues, du lundi au vendredi) : `timetable` (une semaine, `week` = 0 pour celle-ci,
 1 pour la suivante…) et `upcoming_evaluations` (les contrôles, examens et oraux des
 prochains jours), pour planifier les révisions avec Claude.
+
+Et ta boîte mail de la fac, en lecture seule (rien n'est marqué comme lu) : `list_mails`,
+`search_mails` et `read_mail`. Seulement si Agora garde le mot de passe (chiffré par Windows) :
+en mode « demander à chaque ouverture », Claude n'y a pas accès.
 
 **Depuis l'appli** : Réglages > Serveur MCP. Indique le dossier de ce dépôt (avec sa
 `.venv`), le dossier des cours, le port et ton adresse Tailscale, puis **Démarrer**.

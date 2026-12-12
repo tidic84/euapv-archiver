@@ -16,6 +16,15 @@ sha2 = "0.10"
 tar = "0.4"
 dirs = "5"
 thiserror = "1"
+mail-parser = "1.0.4"
+
+# TLS de la messagerie : le même rustls (moteur ring) que ureq, sans nouvelle dépendance.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+
+# Mot de passe de la messagerie gardé par le Gestionnaire d'identification de Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 [[bin]]
 name = "euapv-cli"

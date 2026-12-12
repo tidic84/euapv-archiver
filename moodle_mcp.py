@@ -15,6 +15,7 @@ Outils exposés :
   search_files        recherche d'un mot dans tous les supports
   timetable           emploi du temps d'une semaine (celui de l'appli, matières masquées exclues)
   upcoming_evaluations  évaluations (contrôles, examens, oraux) des prochains jours
+  list_mails / read_mail / search_mails  boîte mail de la fac (si Agora garde le mot de passe)
 
 Accès protégé par un secret dans l'URL : https://<ton-pc>.ts.net/<secret>/mcp
 (Claude ne sait pas envoyer d'en-tête personnalisé pour un connecteur ; l'URL
@@ -27,7 +28,12 @@ Dépendances : pip install -r requirements.txt (mcp, uvicorn, pdfminer.six, pypd
 import argparse
 import contextlib
 import hashlib
+import email
+import email.header
+import email.policy
+import email.utils
 import hmac
+import imaplib
 import io
 import json
 import logging
@@ -70,7 +76,8 @@ mcp = MCPServer(
         "puis read_file pour lire un support. read_file renvoie le texte par morceaux : "
         "continue avec next_offset si besoin. search_files retrouve une notion. "
         "timetable donne l'emploi du temps de la semaine et upcoming_evaluations les "
-        "prochaines évaluations, pour planifier les révisions."),
+        "prochaines évaluations, pour planifier les révisions. list_mails, search_mails et "
+        "read_mail lisent la boîte mail de la fac (sans rien marquer comme lu)."),
 )
 
 
@@ -683,6 +690,183 @@ def upcoming_evaluations(days: int = 30) -> str:
         return "\n".join([*notes, f"Aucune évaluation dans les {days} prochains jours."])
     lines = [f"{_day_label(to_paris(e['start']))}{_event_line(e)}" for e in found]
     return "\n".join([*notes, f"{len(found)} évaluation(s) dans les {days} prochains jours :", *lines])
+
+
+# --------------------------------------------------------------------------- mails
+#
+# La boîte Partage de la fac, en lecture seule (rien n'est marqué comme lu), avec le compte
+# configuré dans Agora. Seulement si Agora garde le mot de passe : il est alors chiffré dans le
+# Gestionnaire d'identification de Windows (cible « Agora/mail »), relu ici.
+
+MAIL_TARGET = "Agora/mail"
+
+
+def _stored_mail_password(user, target=MAIL_TARGET):
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("lo", wintypes.DWORD), ("hi", wintypes.DWORD)]
+
+    class CREDENTIAL(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD),
+                    ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+                    ("LastWritten", FILETIME), ("CredentialBlobSize", wintypes.DWORD),
+                    ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wintypes.DWORD),
+                    ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p),
+                    ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                 ctypes.POINTER(ctypes.POINTER(CREDENTIAL))]
+    advapi.CredFree.argtypes = [ctypes.c_void_p]
+    found = ctypes.POINTER(CREDENTIAL)()
+    if not advapi.CredReadW(target, 1, 0, ctypes.byref(found)):  # 1 = CRED_TYPE_GENERIC
+        return None
+    try:
+        cred = found.contents
+        if cred.UserName != user:
+            return None
+        return ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize).decode("utf-16-le")
+    finally:
+        advapi.CredFree(found)
+
+
+def _mailbox():
+    """Connexion IMAP avec le compte d'Agora (erreur claire sinon)."""
+    cfg = app_config().get("mail") or {}
+    user = cfg.get("user")
+    if not user:
+        raise RuntimeError("Messagerie non configurée : connecte-toi dans Agora (page Mails).")
+    if not cfg.get("remember"):
+        raise RuntimeError("Dans Agora, le mot de passe de la messagerie est demandé à chaque "
+                           "ouverture : Claude ne peut pas lire les mails. Choisis « Le garder "
+                           "(chiffré par Windows) » dans Agora pour l'autoriser.")
+    password = _stored_mail_password(user)
+    if not password:
+        raise RuntimeError("Mot de passe de la messagerie introuvable : reconnecte-toi dans "
+                           "Agora (page Mails).")
+    m = imaplib.IMAP4_SSL(cfg.get("host") or "partage.univ-avignon.fr", int(cfg.get("port") or 993),
+                          timeout=60)
+    # AUTHENTICATE PLAIN accepte les mots de passe accentués (LOGIN d'imaplib non).
+    m.authenticate("PLAIN", lambda _: f"\0{user}\0{password}".encode("utf-8"))
+    return m
+
+
+def _header(value):
+    try:
+        return str(email.header.make_header(email.header.decode_header(value or ""))).strip()
+    except Exception:
+        return (value or "").strip()
+
+
+def _mail_line(uid, raw_headers, flags):
+    h = email.message_from_bytes(raw_headers)
+    sender = email.utils.parseaddr(_header(h.get("From")))
+    who = sender[0] or sender[1] or "?"
+    try:
+        when = email.utils.parsedate_to_datetime(h.get("Date")).astimezone()
+        when = when.strftime("%d/%m %H:%M")
+    except Exception:
+        when = "?"
+    unread = "" if b"\\Seen" in flags else "[non lu] "
+    return f"uid {uid} · {when} · {unread}{who} — {_header(h.get('Subject')) or '(sans objet)'}"
+
+
+def _summaries(m, uids):
+    if not uids:
+        return []
+    _, data = m.uid("FETCH", b",".join(uids),
+                    "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+    lines = []
+    for part in data:
+        if not isinstance(part, tuple):
+            continue
+        meta = part[0]
+        uid = re.search(rb"UID (\d+)", meta)
+        flags = re.search(rb"FLAGS \(([^)]*)\)", meta)
+        lines.append((int(uid[1]) if uid else 0,
+                      _mail_line(uid[1].decode() if uid else "?", part[1], flags[1] if flags else b"")))
+    return [line for _, line in sorted(lines, reverse=True)]
+
+
+def _select(m, folder):
+    typ, _ = m.select('"' + folder.replace('"', '\\"') + '"', readonly=True)
+    if typ != "OK":
+        raise ValueError(f"Dossier « {folder} » introuvable (INBOX, Sent, Drafts, Trash…).")
+
+
+@mcp.tool(annotations=READ)
+def list_mails(folder: str = "INBOX", limit: int = 20, unread_only: bool = False) -> str:
+    """Derniers mails de la boîte de la fac (le plus récent d'abord) : uid, date, expéditeur,
+    objet, [non lu]. folder : INBOX, Sent, Drafts, Trash… Ne marque rien comme lu.
+    """
+    m = _mailbox()
+    try:
+        _select(m, folder)
+        _, data = m.uid("SEARCH", "UNSEEN" if unread_only else "ALL")
+        uids = data[0].split()[-max(1, min(int(limit), 100)):]
+        lines = _summaries(m, uids)
+    finally:
+        m.logout()
+    if not lines:
+        return "Aucun mail non lu." if unread_only else f"Aucun mail dans {folder}."
+    return f"{len(lines)} mail(s) dans {folder} :\n" + "\n".join(lines)
+
+
+@mcp.tool(annotations=READ)
+def search_mails(query: str, folder: str = "INBOX", limit: int = 20) -> str:
+    """Cherche un mot dans les mails (expéditeur, objet, texte), le plus récent d'abord.
+    Ne marque rien comme lu.
+    """
+    if len(query.strip()) < 2:
+        raise ValueError("Requête trop courte.")
+    m = _mailbox()
+    try:
+        _select(m, folder)
+        m.literal = query.strip().encode("utf-8")
+        _, data = m.uid("SEARCH", "CHARSET", "UTF-8", "TEXT")
+        uids = data[0].split()[-max(1, min(int(limit), 100)):]
+        lines = _summaries(m, uids)
+    finally:
+        m.logout()
+    if not lines:
+        return f"Aucun mail ne contient « {query} » dans {folder}."
+    return f"{len(lines)} mail(s) avec « {query} » :\n" + "\n".join(lines)
+
+
+@mcp.tool(annotations=READ)
+def read_mail(uid: int, folder: str = "INBOX") -> str:
+    """Un mail en entier : en-têtes, texte (le HTML est converti), pièces jointes. uid : celui
+    donné par list_mails ou search_mails. Ne le marque pas comme lu.
+    """
+    m = _mailbox()
+    try:
+        _select(m, folder)
+        _, data = m.uid("FETCH", str(int(uid)), "(BODY.PEEK[])")
+    finally:
+        m.logout()
+    raw = next((part[1] for part in data if isinstance(part, tuple)), None)
+    if raw is None:
+        raise ValueError(f"Mail uid {uid} introuvable dans {folder}.")
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    body = msg.get_body(preferencelist=("plain", "html"))
+    text = ""
+    if body is not None:
+        text = body.get_content()
+        if body.get_content_type() == "text/html":
+            text = mf.html_to_text(text)
+    attachments = [a.get_filename() or "pièce jointe" for a in msg.iter_attachments()]
+    head = [f"De : {msg.get('From', '')}", f"À : {msg.get('To', '')}", f"Date : {msg.get('Date', '')}",
+            f"Objet : {msg.get('Subject', '')}"]
+    if attachments:
+        head.append("Pièces jointes : " + ", ".join(attachments))
+    text = text.strip()
+    if len(text) > 30000:
+        text = text[:30000] + "\n\n[… mail coupé]"
+    return "\n".join(head) + "\n\n" + (text or "(mail vide)")
 
 
 # --------------------------------------------------------------------------- HTTP + secret
