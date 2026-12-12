@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use archiver_core::moodle::{auth, Client};
 use archiver_core::sync::{sync_courses, Progress};
 use archiver_core::transfer::{export, import_file, import_plain_folder, Scope};
+use archiver_core::updates::{check_courses, sync_news, CourseState};
 use archiver_core::util::{fold, format_date, format_size};
 use archiver_core::{AcademicYear, Archive, Config, Error, Result};
 
@@ -21,7 +22,12 @@ Commandes :
   courses                  Lister tes cours sur Moodle
   sync [--year 2025-2026] [--course NOM]...
                            Archiver tes cours (tous par défaut) dans l'année choisie
-  list                     Ce que contient l'archive
+  check [--year 2025-2026] Voir ce qui a changé sur Moodle depuis le dernier archivage
+                           (quelques requêtes, rien n'est téléchargé)
+  update [--year 2025-2026]
+                           Récupérer seulement les fichiers nouveaux ou modifiés des cours
+                           déjà archivés dans l'année
+  list                    Ce que contient l'archive
   export FICHIER.euapv [--year 2025-2026]
                            Exporter l'archive (ou une année)
   import CHEMIN [--year 2025-2026]
@@ -202,13 +208,50 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             println!("\nTerminé : {}", report.summary());
         }
+        "check" | "update" => {
+            let year = year_arg(&mut a)?;
+            let cl = client(&cfg)?;
+            let archive = Archive::open(&archive_dir)?;
+            let courses = cl.courses()?;
+            let report = check_courses(&cl, &archive, year, &courses)?;
+            for c in &report.checks {
+                let state = match &c.state {
+                    CourseState::NotArchived => "pas encore archivé".to_string(),
+                    CourseState::UpToDate => "à jour".to_string(),
+                    CourseState::News(files) => format!("{} fichier(s) nouveau(x) ou modifié(s)", files.len()),
+                    CourseState::Failed(e) => format!("vérification impossible : {e}"),
+                };
+                println!("{:>6}  {}  →  {state}", c.course.id, c.course.display_name());
+                if let CourseState::News(files) = &c.state {
+                    for f in files {
+                        println!("          + {f}");
+                    }
+                }
+            }
+            // site_info + liste des cours, puis la vérification elle-même.
+            println!("\n{} ({} requêtes à Moodle)", report.summary(), report.requests + 2);
+            if cmd == "update" && report.has_news() {
+                let progress = Mutex::new(Progress::default());
+                let cancel = AtomicBool::new(false);
+                let r = sync_news(&cl, &archive, &report, &progress, &cancel)?;
+                for line in &progress.lock().map(|p| p.log.clone()).unwrap_or_default() {
+                    println!("{line}");
+                }
+                println!("\nRécupéré : {}", r.summary());
+            }
+        }
         "list" => {
             let archive = Archive::open(&archive_dir)?;
             for y in archive.years()? {
                 println!("\n{y}");
                 for c in archive.courses(y)? {
+                    let news = if c.new_files > 0 {
+                        format!(", {} nouveau(x)", c.new_files)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "  {}  ({} fichiers, {}, archivé le {})",
+                        "  {}  ({} fichiers{news}, {}, archivé le {})",
                         c.fullname,
                         c.file_count,
                         format_size(c.total_size),

@@ -77,17 +77,17 @@ fn update(progress: &Mutex<Progress>, f: impl FnOnce(&mut Progress)) {
 }
 
 /// Un fichier à récupérer dans un cours.
-struct Planned {
-    url: String,
-    path: String,
+pub(crate) struct Planned {
+    pub(crate) url: String,
+    pub(crate) path: String,
     section: String,
     module: String,
-    size: u64,
-    timemodified: i64,
+    pub(crate) size: u64,
+    pub(crate) timemodified: i64,
 }
 
 /// Traduit le contenu Moodle d'un cours en plan + liste de fichiers à récupérer.
-fn plan_course(sections: &[Section]) -> (Vec<OutlineSection>, Vec<Planned>) {
+pub(crate) fn plan_course(sections: &[Section]) -> (Vec<OutlineSection>, Vec<Planned>) {
     let mut outline = Vec::new();
     let mut files = Vec::new();
     for (si, sec) in sections.iter().enumerate() {
@@ -168,12 +168,27 @@ pub fn sync_course(
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Result<SyncReport> {
+    let sections = client.course_contents(course.id)?;
+    sync_course_with(client, archive, year, course, &sections, progress, cancel)
+}
+
+/// Comme [`sync_course`], avec le contenu du cours déjà lu sur Moodle (par la vérification des
+/// nouveautés) : évite de le redemander.
+pub fn sync_course_with(
+    client: &Client,
+    archive: &Archive,
+    year: AcademicYear,
+    course: &Course,
+    sections: &[Section],
+    progress: &Mutex<Progress>,
+    cancel: &AtomicBool,
+) -> Result<SyncReport> {
+    let started = now_unix();
     let mut report = SyncReport {
         courses: 1,
         ..Default::default()
     };
-    let sections = client.course_contents(course.id)?;
-    let (outline, planned) = plan_course(&sections);
+    let (outline, planned) = plan_course(sections);
 
     let mut template = CourseManifest::new(year, course.display_name());
     template.site = client.url.clone();
@@ -264,7 +279,19 @@ pub fn sync_course(
         }
         update(progress, |p| p.files_done += 1);
     }
-    manifest.last_sync = now_unix();
+    let now = now_unix();
+    // Premier archivage : rien n'est « nouveau ». Cours archivé avant cette version : ce qui
+    // arrive depuis le dernier archivage l'est.
+    if manifest.viewed_at == 0 {
+        manifest.viewed_at = if manifest.last_sync > 0 {
+            manifest.last_sync
+        } else {
+            now
+        };
+    }
+    manifest.last_sync = now;
+    // Le contenu a été lu juste avant `started` : c'est de là que repart la prochaine vérification.
+    manifest.checked_at = started;
     save_manifest(&dir, &manifest)?;
     Ok(report)
 }
@@ -278,22 +305,39 @@ pub fn sync_courses(
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Result<SyncReport> {
+    let items: Vec<(&Course, Option<&[Section]>)> = courses.iter().map(|c| (c, None)).collect();
+    sync_many(client, archive, year, &items, progress, cancel)
+}
+
+/// Archive plusieurs cours ; le contenu de certains peut avoir déjà été lu sur Moodle.
+pub(crate) fn sync_many(
+    client: &Client,
+    archive: &Archive,
+    year: AcademicYear,
+    items: &[(&Course, Option<&[Section]>)],
+    progress: &Mutex<Progress>,
+    cancel: &AtomicBool,
+) -> Result<SyncReport> {
     let mut total = SyncReport::default();
     update(progress, |p| {
         p.running = true;
         p.finished = false;
-        p.course_total = courses.len();
+        p.course_total = items.len();
         p.report = SyncReport::default();
         p.error = None;
     });
-    for (i, course) in courses.iter().enumerate() {
+    for (i, (course, sections)) in items.iter().enumerate() {
         let name = course.display_name();
         update(progress, |p| {
             p.course_index = i + 1;
             p.current_course = name.clone();
             p.push_log(format!("== {name}"));
         });
-        match sync_course(client, archive, year, course, progress, cancel) {
+        let result = match sections {
+            Some(s) => sync_course_with(client, archive, year, course, s, progress, cancel),
+            None => sync_course(client, archive, year, course, progress, cancel),
+        };
+        match result {
             Ok(r) => {
                 total.courses += 1;
                 total.added += r.added;

@@ -119,6 +119,13 @@ pub struct CourseManifest {
     pub created_at: i64,
     #[serde(default)]
     pub last_sync: i64,
+    /// Dernière vérification des nouveautés sur Moodle (Unix), 0 si jamais.
+    #[serde(default)]
+    pub checked_at: i64,
+    /// Dernière ouverture du cours dans l'appli (Unix). Les fichiers entrés après sont
+    /// « nouveaux ». 0 : rien n'est marqué nouveau.
+    #[serde(default)]
+    pub viewed_at: i64,
     #[serde(default)]
     pub outline: Vec<OutlineSection>,
     #[serde(default)]
@@ -140,6 +147,8 @@ impl CourseManifest {
             summary: String::new(),
             created_at: now_unix(),
             last_sync: 0,
+            checked_at: 0,
+            viewed_at: 0,
             outline: Vec::new(),
             files: Vec::new(),
             seen: Vec::new(),
@@ -148,6 +157,31 @@ impl CourseManifest {
 
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// Les fichiers entrés dans l'archive après ce moment sont « nouveaux ».
+    pub fn new_since(&self) -> i64 {
+        if self.viewed_at > 0 {
+            self.viewed_at
+        } else {
+            i64::MAX
+        }
+    }
+
+    /// Fichiers arrivés depuis la dernière ouverture du cours dans l'appli.
+    pub fn new_file_count(&self) -> usize {
+        let since = self.new_since();
+        self.files.iter().filter(|f| f.added_at > since).count()
+    }
+
+    /// Date à donner à Moodle pour savoir ce qui a changé depuis : la dernière lecture du cours
+    /// (vérification ou archivage). 0 si le cours n'a jamais été archivé depuis Moodle.
+    pub fn changes_since(&self) -> i64 {
+        if self.checked_at > 0 {
+            self.checked_at
+        } else {
+            self.last_sync
+        }
     }
 
     pub fn has_hash(&self, sha256: &str) -> bool {
@@ -245,6 +279,8 @@ pub struct CourseSummary {
     pub file_count: usize,
     pub total_size: u64,
     pub last_sync: i64,
+    /// Fichiers arrivés depuis la dernière ouverture du cours dans l'appli.
+    pub new_files: usize,
 }
 
 /// Ce qu'a donné l'ajout d'un fichier dans un cours.
@@ -332,6 +368,7 @@ impl Archive {
                 file_count: m.files.len(),
                 total_size: m.total_size(),
                 last_sync: m.last_sync,
+                new_files: m.new_file_count(),
             });
         }
         out.sort_by_key(|c| crate::util::fold(&c.fullname));
@@ -418,6 +455,19 @@ pub fn save_manifest(course_dir: &Path, m: &CourseManifest) -> Result<()> {
     fs::rename(&tmp, course_dir.join(MANIFEST))?;
     fs::write(course_dir.join(OUTLINE_MD), m.outline_markdown())?;
     Ok(())
+}
+
+/// Note que le cours vient d'être ouvert dans l'appli. Renvoie le manifeste et la date à partir
+/// de laquelle les fichiers étaient « nouveaux » avant cette ouverture (pour les montrer encore
+/// pendant qu'il est affiché).
+pub fn mark_viewed(course_dir: &Path) -> Result<(CourseManifest, i64)> {
+    let mut m = load_manifest(course_dir)?;
+    let before = m.new_since();
+    if m.new_file_count() > 0 || m.viewed_at == 0 {
+        m.viewed_at = now_unix();
+        save_manifest(course_dir, &m)?;
+    }
+    Ok((m, before))
 }
 
 /// Vérifie qu'un chemin relatif reste dans son dossier (pas de « .. », pas d'absolu).

@@ -5,6 +5,8 @@
 //! - [`transfer`] : export d'une archive en fichier `.euapv` et import qui *ajoute* sans jamais
 //!   remplacer ni supprimer.
 //! - [`sync`] : récupération des cours depuis Moodle vers l'archive.
+//! - [`updates`] : synchro intelligente, qui repère les nouveautés avec peu de requêtes et ne
+//!   récupère que les fichiers nouveaux ou modifiés.
 //!
 //! Le cœur ne dépend d'aucune interface : l'appli GPUI et le petit outil en ligne de commande
 //! `euapv-cli` s'appuient tous les deux dessus.
@@ -15,6 +17,7 @@ pub mod error;
 pub mod moodle;
 pub mod sync;
 pub mod transfer;
+pub mod updates;
 pub mod util;
 pub mod year;
 

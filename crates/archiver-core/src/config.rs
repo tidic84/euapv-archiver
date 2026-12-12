@@ -24,6 +24,13 @@ pub struct Config {
     /// Dossier de l'archive. Vide : dossier par défaut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_dir: Option<PathBuf>,
+    /// Vérifier et récupérer les nouveautés tout seul (au lancement puis toutes les heures).
+    /// Absent : oui.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sync: Option<bool>,
+    /// Dernière vérification des nouveautés (Unix), 0 si jamais.
+    #[serde(default)]
+    pub last_check: i64,
 }
 
 impl Config {
@@ -92,6 +99,15 @@ impl Config {
 
     pub fn is_logged_in(&self) -> bool {
         !self.moodle_url.is_empty() && self.token.as_deref().is_some_and(|t| !t.is_empty())
+    }
+
+    pub fn auto_sync(&self) -> bool {
+        self.auto_sync.unwrap_or(true)
+    }
+
+    /// Une vérification automatique est-elle due (au plus une par heure) ?
+    pub fn check_due(&self, now: i64) -> bool {
+        self.auto_sync() && self.is_logged_in() && now - self.last_check >= crate::updates::CHECK_INTERVAL_SECS
     }
 }
 

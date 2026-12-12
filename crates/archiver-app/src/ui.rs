@@ -102,6 +102,20 @@ pub fn badge(p: Pal, text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// Badge plein, couleur principale : ce qui est nouveau.
+pub fn badge_new(p: Pal, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .bg(p.primary)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.primary_fg)
+        .child(text.into())
+}
+
 /// Bandeau de message (succès ou erreur).
 pub fn banner(p: Pal, text: impl Into<SharedString>, error: bool) -> Div {
     let tone = if error { p.danger } else { p.success };

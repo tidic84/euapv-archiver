@@ -116,6 +116,53 @@ pub struct Content {
     pub mimetype: Option<String>,
 }
 
+/// Réponse de `core_course_get_updates_since` : les activités qui ont bougé depuis une date.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CourseUpdates {
+    #[serde(default)]
+    pub instances: Vec<UpdatedInstance>,
+    #[serde(default)]
+    pub warnings: Vec<UpdateWarning>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdatedInstance {
+    /// « module » pour une activité.
+    #[serde(default)]
+    pub contextlevel: String,
+    /// Identifiant de l'activité (cmid).
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub updates: Vec<UpdateItem>,
+}
+
+/// Ce qui a changé dans une activité : « configuration », « contentfiles », « discussions »…
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateItem {
+    #[serde(default)]
+    pub name: String,
+    /// Absent pour certains changements (nouvelles discussions d'un forum par exemple).
+    #[serde(default)]
+    pub timeupdated: Option<i64>,
+    #[serde(default)]
+    pub itemids: Option<Vec<i64>>,
+}
+
+/// Avertissement : « missingcallback » veut dire que ce type d'activité ne sait pas dire s'il a
+/// changé. Il faut alors comparer ses fichiers soi-même.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateWarning {
+    #[serde(default)]
+    pub item: String,
+    #[serde(default)]
+    pub itemid: i64,
+    #[serde(default)]
+    pub warningcode: String,
+    #[serde(default)]
+    pub message: String,
+}
+
 /// Résultat d'un téléchargement : empreinte SHA-256 (hexadécimal) et taille.
 #[derive(Debug, Clone)]
 pub struct Downloaded {
@@ -199,6 +246,16 @@ impl Client {
 
     pub fn course_contents(&self, course_id: i64) -> Result<Vec<Section>> {
         let v = self.call("core_course_get_contents", &[("courseid", course_id.to_string())])?;
+        Ok(serde_json::from_value(v)?)
+    }
+
+    /// Ce qui a changé dans un cours depuis `since` (Unix), sans rien télécharger.
+    /// C'est la fonction qu'utilise l'app mobile pour sa synchronisation.
+    pub fn updates_since(&self, course_id: i64, since: i64) -> Result<CourseUpdates> {
+        let v = self.call(
+            "core_course_get_updates_since",
+            &[("courseid", course_id.to_string()), ("since", since.to_string())],
+        )?;
         Ok(serde_json::from_value(v)?)
     }
 

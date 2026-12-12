@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use archiver_core::archive::{load_manifest, CourseManifest, FileEntry};
+use archiver_core::archive::{load_manifest, mark_viewed, CourseManifest, FileEntry};
 use archiver_core::config::normalize_url;
 use archiver_core::moodle::{auth, Client, Course};
-use archiver_core::sync::{sync_courses, Progress};
+use archiver_core::sync::{sync_courses, Progress, SyncReport};
 use archiver_core::transfer::{self, Scope};
-use archiver_core::util::{fold, format_date, format_size};
+use archiver_core::updates::{check_courses, sync_news, CheckReport, CourseState};
+use archiver_core::util::{fold, format_date, format_size, now_unix};
 use archiver_core::{AcademicYear, Archive, Config, CourseSummary};
 use gpui::{
     div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window,
@@ -52,6 +53,8 @@ pub struct ArchiverApp {
     year: Option<AcademicYear>,
     courses: Vec<CourseSummary>,
     open_course: Option<(PathBuf, CourseManifest)>,
+    /// Les fichiers du cours ouvert entrés après ce moment sont marqués « nouveau ».
+    open_course_new_since: i64,
     search: Entity<InputState>,
 
     // Connexion
@@ -73,6 +76,13 @@ pub struct ArchiverApp {
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
     syncing: bool,
+    /// L'archivage en cours ne récupère que les nouveautés.
+    syncing_news: bool,
+
+    // Nouveautés
+    checking: bool,
+    check: Option<CheckReport>,
+    check_error: Option<String>,
 
     // Réglages
     import_year_input: Entity<InputState>,
@@ -110,6 +120,7 @@ impl ArchiverApp {
             year: None,
             courses: Vec::new(),
             open_course: None,
+            open_course_new_since: i64::MAX,
             search,
             login_mode: LoginMode::Cas,
             passport: auth::new_passport(),
@@ -127,6 +138,10 @@ impl ArchiverApp {
             progress: Arc::new(Mutex::new(Progress::default())),
             cancel: Arc::new(AtomicBool::new(false)),
             syncing: false,
+            syncing_news: false,
+            checking: false,
+            check: None,
+            check_error: None,
             import_year_input,
             busy: false,
             _subscriptions: subscriptions,
@@ -135,10 +150,32 @@ impl ArchiverApp {
         if app.years.is_empty() {
             app.page = Page::Sync;
         }
-        if app.config.is_logged_in() {
+        // Une vérification due va de toute façon relire la liste des cours.
+        if app.config.is_logged_in() && !app.config.check_due(now_unix()) {
             app.load_remote_courses(cx);
         }
+        app.watch_for_news(cx);
         app
+    }
+
+    /// Vérifie les nouveautés au lancement puis toutes les heures (au plus), tant que la
+    /// fenêtre est ouverte. Rafraîchit aussi chaque minute le « vérifié il y a … ».
+    fn watch_for_news(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.config.check_due(now_unix()) && !this.checking && !this.syncing && !this.login_busy {
+                        this.check_news(false, cx);
+                    }
+                    cx.notify();
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(60)).await;
+        })
+        .detach();
     }
 
     // ------------------------------------------------------------------ outils
@@ -276,6 +313,8 @@ impl ArchiverApp {
         let _ = self.config.save();
         self.remote.clear();
         self.remote_selected.clear();
+        self.check = None;
+        self.check_error = None;
         self.passport = auth::new_passport();
         self.notify_ok("Déconnecté. Le jeton a été effacé de cet ordinateur.");
     }
@@ -331,21 +370,133 @@ impl ArchiverApp {
             self.notify_err("Coche au moins un cours.");
             return;
         }
+        let ids: Vec<i64> = courses.iter().map(|c| c.id).collect();
+        self.launch_sync(year, ids, false, cx, move |progress, cancel| {
+            sync_courses(&client, &archive, year, &courses, progress, cancel)
+        });
+    }
 
+    /// L'année où ranger ce qui vient de Moodle : celle du champ, sinon l'année en cours.
+    fn sync_year(&self, cx: &Context<Self>) -> AcademicYear {
+        Self::input_text(&self.year_input, cx)
+            .parse()
+            .unwrap_or_else(|_| AcademicYear::current())
+    }
+
+    /// Demande à Moodle ce qui a changé (quelques requêtes), puis récupère tout seul les
+    /// fichiers nouveaux ou modifiés des cours déjà archivés. `manual` : lancé par le bouton,
+    /// on dit aussi quand tout est à jour.
+    fn check_news(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.checking || self.syncing {
+            return;
+        }
+        let Some(client) = self.client() else { return };
+        let Some(archive) = self.archive.clone() else { return };
+        let year = self.sync_year(cx);
+        self.checking = true;
+        self.check_error = None;
+        if self.remote.is_empty() {
+            self.remote_loading = true;
+        }
+        self.run_bg(
+            cx,
+            move || -> archiver_core::Result<(Vec<Course>, CheckReport)> {
+                let courses = client.courses()?;
+                let report = check_courses(&client, &archive, year, &courses)?;
+                Ok((courses, report))
+            },
+            move |this, result, cx| {
+                this.checking = false;
+                this.remote_loading = false;
+                // Même en cas d'échec : on réessaie dans une heure, pas à chaque minute.
+                this.config.last_check = now_unix();
+                let _ = this.config.save();
+                match result {
+                    Ok((courses, report)) => {
+                        if this.remote.is_empty() {
+                            this.remote_selected = courses.iter().map(|c| c.id).collect();
+                        }
+                        this.remote = courses;
+                        this.remote_error = None;
+                        let has_news = report.has_news();
+                        if manual && !has_news {
+                            this.notify_ok(format!("Nouveautés : {}.", report.summary()));
+                        }
+                        this.check = Some(report.clone());
+                        this.reload_archive();
+                        // Un archivage lancé à la main entre-temps récupère déjà tout.
+                        if has_news && !this.syncing {
+                            this.start_news_sync(report, cx);
+                        }
+                    }
+                    Err(e) => {
+                        let text = if e.is_invalid_token() {
+                            "Ta session Moodle a expiré : reconnecte-toi.".to_string()
+                        } else {
+                            e.to_string()
+                        };
+                        if manual {
+                            this.notify_err(format!("Vérification impossible : {text}"));
+                        }
+                        if e.is_invalid_token() {
+                            this.remote_error = Some(text.clone());
+                        }
+                        this.check_error = Some(text);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Récupère les nouveautés trouvées par la vérification (fichiers manquants seulement).
+    fn start_news_sync(&mut self, report: CheckReport, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        let Some(archive) = self.archive.clone() else { return };
+        let year = report.year;
+        let ids: Vec<i64> = report
+            .checks
+            .iter()
+            .filter(|c| matches!(c.state, CourseState::News(_)))
+            .map(|c| c.course.id)
+            .collect();
+        self.launch_sync(year, ids, true, cx, move |progress, cancel| {
+            sync_news(&client, &archive, &report, progress, cancel)
+        });
+    }
+
+    /// Après un archivage réussi, ces cours ne sont plus « nouveaux » ni en attente.
+    fn mark_synced(&mut self, ids: &[i64]) {
+        if let Some(report) = &mut self.check {
+            for c in &mut report.checks {
+                if ids.contains(&c.course.id) {
+                    c.state = CourseState::UpToDate;
+                }
+            }
+        }
+    }
+
+    /// Lance un archivage en arrière-plan et suit son avancement à l'écran.
+    fn launch_sync<W>(&mut self, year: AcademicYear, ids: Vec<i64>, news: bool, cx: &mut Context<Self>, work: W)
+    where
+        W: FnOnce(&Mutex<Progress>, &AtomicBool) -> archiver_core::Result<SyncReport> + Send + 'static,
+    {
         self.syncing = true;
-        self.toast = None;
+        self.syncing_news = news;
+        if !news {
+            self.toast = None;
+        }
         self.cancel.store(false, Ordering::Relaxed);
         if let Ok(mut p) = self.progress.lock() {
             *p = Progress::default();
             p.running = true;
-            p.course_total = courses.len();
+            p.course_total = ids.len();
         }
         let progress = self.progress.clone();
         let progress_bg = self.progress.clone();
         let cancel = self.cancel.clone();
 
         let task = cx.background_executor().spawn(async move {
-            let result = sync_courses(&client, &archive, year, &courses, &progress_bg, &cancel);
+            let result = work(&progress_bg, &cancel);
             if let Ok(mut p) = progress_bg.lock() {
                 p.running = false;
                 p.finished = true;
@@ -368,7 +519,12 @@ impl ArchiverApp {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.syncing = false;
+                this.syncing_news = false;
+                if result.is_ok() {
+                    this.mark_synced(&ids);
+                }
                 match result {
+                    Ok(report) if news => this.notify_ok(format!("Nouveautés récupérées : {}.", report.summary())),
                     Ok(report) => this.notify_ok(format!("Archivage terminé : {}.", report.summary())),
                     Err(archiver_core::Error::Cancelled) => {
                         this.notify_ok("Archivage arrêté. Ce qui était déjà récupéré est gardé.")
@@ -526,6 +682,7 @@ impl ArchiverApp {
             Some(name) if self.config.is_logged_in() => format!("Connecté : {name}"),
             _ => "Non connecté".to_string(),
         };
+        let news_status = self.news_status();
 
         v_flex()
             .w(px(236.))
@@ -585,16 +742,51 @@ impl ArchiverApp {
             .children(years)
             .child(div().flex_1())
             .child(
-                div()
+                v_flex()
                     .px_3()
                     .py_2()
+                    .gap_0p5()
                     .border_t_1()
                     .border_color(p.sidebar_border)
                     .text_xs()
                     .text_color(p.muted_fg)
-                    .child(account),
+                    .child(account)
+                    .when_some(news_status, |d, s| d.child(s)),
             )
             .into_any_element()
+    }
+
+    /// Une ligne sur la recherche de nouveautés, pour le bas de la barre latérale.
+    fn news_status(&self) -> Option<String> {
+        if !self.config.is_logged_in() {
+            return None;
+        }
+        if self.checking {
+            return Some("Recherche de nouveautés…".into());
+        }
+        if self.syncing_news {
+            return Some("Récupération des nouveautés…".into());
+        }
+        if self.check_error.is_some() {
+            return Some(format!("Vérification impossible ({})", ago(self.config.last_check)));
+        }
+        if self.config.last_check > 0 {
+            return Some(format!("Nouveautés vérifiées {}", ago(self.config.last_check)));
+        }
+        None
+    }
+
+    /// Ouvre un cours ; ses fichiers arrivés depuis la dernière ouverture restent marqués
+    /// « nouveau » tant qu'il est affiché.
+    fn open_course_dir(&mut self, dir: PathBuf) {
+        match mark_viewed(&dir) {
+            Ok((m, new_since)) => {
+                self.open_course = Some((dir, m));
+                self.open_course_new_since = new_since;
+                self.reload_archive();
+            }
+            Err(e) => self.notify_err(format!("Cours illisible : {e}")),
+        }
     }
 
     fn render_header(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
@@ -759,10 +951,7 @@ impl ArchiverApp {
                 .cursor_pointer()
                 .hover(|s| s.border_color(p.muted_fg.opacity(0.5)).shadow_sm())
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    match load_manifest(&dir) {
-                        Ok(m) => this.open_course = Some((dir.clone(), m)),
-                        Err(e) => this.notify_err(format!("Cours illisible : {e}")),
-                    }
+                    this.open_course_dir(dir.clone());
                     cx.notify();
                 }))
                 .child(
@@ -775,6 +964,9 @@ impl ArchiverApp {
                 .child(
                     h_flex()
                         .gap_2()
+                        .when(c.new_files > 0, |d| {
+                            d.child(ui::badge_new(p, plural(c.new_files, "nouveau", "nouveaux")))
+                        })
                         .child(ui::badge(p, format!("{} fichiers", c.file_count)))
                         .child(ui::badge(p, format_size(c.total_size))),
                 )
@@ -859,6 +1051,8 @@ impl ArchiverApp {
         let order: Vec<&str> = m.outline.iter().map(|s| s.name.as_str()).collect();
         groups.sort_by_key(|(k, _)| order.iter().position(|o| *o == k.as_str()).unwrap_or(usize::MAX));
 
+        let new_since = self.open_course_new_since;
+        let new_count = m.files.iter().filter(|f| f.added_at > new_since).count();
         let mut row_ix = 0usize;
         let sections =
             groups.into_iter().map(|(name, files)| {
@@ -870,6 +1064,7 @@ impl ArchiverApp {
                             let path = dir.join(&f.path);
                             let file_name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
                             let sub = f.path.rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
+                            let is_new = f.added_at > new_since;
                             h_flex()
                                 .id(("file", row_ix))
                                 .w_full()
@@ -891,6 +1086,7 @@ impl ArchiverApp {
                                             d.child(div().text_xs().text_color(p.muted_fg).truncate().child(sub))
                                         }),
                                 )
+                                .when(is_new, |d| d.child(ui::badge_new(p, "nouveau")))
                                 .child(
                                     div()
                                         .flex_none()
@@ -968,6 +1164,9 @@ impl ArchiverApp {
                     .child(ui::badge(p, m.year.label()))
                     .when(!m.shortname.is_empty() && m.shortname != m.fullname, |d| {
                         d.child(ui::badge(p, m.shortname.clone()))
+                    })
+                    .when(new_count > 0, |d| {
+                        d.child(ui::badge_new(p, plural(new_count, "nouveau", "nouveaux")))
                     })
                     .child(ui::badge(p, format!("{} fichiers", m.files.len())))
                     .child(ui::badge(p, format_size(m.total_size())))
@@ -1172,6 +1371,17 @@ impl ArchiverApp {
                         .truncate()
                         .child(c.display_name()),
                 )
+                .children(
+                    self.check
+                        .as_ref()
+                        .and_then(|r| r.state_of(id))
+                        .map(|state| match state {
+                            CourseState::NotArchived => ui::badge_new(p, "nouveau cours"),
+                            CourseState::News(files) => ui::badge_new(p, plural(files.len(), "nouveau", "nouveaux")),
+                            CourseState::UpToDate => ui::badge(p, "à jour"),
+                            CourseState::Failed(_) => ui::badge(p, "non vérifié"),
+                        }),
+                )
         });
 
         let selected = self.remote_selected.len();
@@ -1286,7 +1496,12 @@ impl ArchiverApp {
                 .child(ui::card_header(
                     p,
                     format!(
-                        "Archivage en cours ({}/{})",
+                        "{} ({}/{})",
+                        if self.syncing_news {
+                            "Récupération des nouveautés"
+                        } else {
+                            "Archivage en cours"
+                        },
                         snap.course_index.max(1),
                         snap.course_total
                     ),
@@ -1313,11 +1528,61 @@ impl ArchiverApp {
         )
     }
 
+    fn render_news(&self, p: Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.config.is_logged_in() {
+            return None;
+        }
+        let description = if self.config.auto_sync() {
+            "L'appli regarde toute seule au lancement puis toutes les heures, et récupère les fichiers \
+             nouveaux ou modifiés des cours déjà archivés. Rien n'est jamais remplacé."
+        } else {
+            "Vérification automatique désactivée (voir Réglages) : utilise le bouton pour regarder."
+        };
+        let status = if self.checking {
+            "Recherche en cours…".to_string()
+        } else if let Some(e) = &self.check_error {
+            format!("Dernière vérification impossible : {e}")
+        } else {
+            match (&self.check, self.config.last_check) {
+                (Some(r), t) => format!("Vérifié {} : {}.", ago(t), r.summary()),
+                (None, t) if t > 0 => format!("Dernière vérification {}.", ago(t)),
+                _ => "Pas encore vérifié.".to_string(),
+            }
+        };
+        Some(
+            ui::card(p)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(ui::card_header(p, "Nouveautés sur Moodle", description)),
+                        )
+                        .child(
+                            Button::new("check-news")
+                                .label("Vérifier maintenant")
+                                .outline()
+                                .small()
+                                .loading(self.checking)
+                                .disabled(self.checking || self.syncing || self.archive.is_none())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.check_news(true, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(ui::muted(p, status))
+                .into_any_element(),
+        )
+    }
+
     fn render_sync(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .gap_5()
             .max_w(px(760.))
             .children(self.render_progress(p, cx))
+            .children(self.render_news(p, cx))
             .child(self.render_login(p, cx))
             .children(self.render_remote(p, cx))
             .into_any_element()
@@ -1383,6 +1648,46 @@ impl ArchiverApp {
                             ),
                     ),
             )
+            .child({
+                let auto = self.config.auto_sync();
+                let set_auto = |on: bool| {
+                    cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.config.auto_sync = Some(on);
+                        if let Err(e) = this.config.save() {
+                            this.notify_err(format!("Réglage non enregistré : {e}"));
+                        }
+                        cx.notify();
+                    })
+                };
+                ui::card(p)
+                    .child(ui::card_header(
+                        p,
+                        "Synchro automatique",
+                        "Au lancement puis au plus une fois par heure, l'appli demande à Moodle ce qui a \
+                         changé (quelques requêtes) et récupère seulement les fichiers nouveaux ou modifiés \
+                         des cours déjà archivés.",
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("auto-on")
+                                    .label("Activée")
+                                    .small()
+                                    .outline()
+                                    .selected(auto)
+                                    .on_click(set_auto(true)),
+                            )
+                            .child(
+                                Button::new("auto-off")
+                                    .label("Désactivée")
+                                    .small()
+                                    .outline()
+                                    .selected(!auto)
+                                    .on_click(set_auto(false)),
+                            ),
+                    )
+            })
             .child(
                 ui::card(p)
                     .child(ui::card_header(p, "Apparence", "Clair ou sombre."))
@@ -1409,6 +1714,27 @@ impl ArchiverApp {
                     .child(ui::muted(p, format!("Réglages : {}", Config::path().display())).text_xs()),
             )
             .into_any_element()
+    }
+}
+
+/// « 1 nouveau », « 3 nouveaux ».
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n > 1 { many } else { one })
+}
+
+/// « à l'instant », « il y a 5 min », « il y a 2 h », sinon la date.
+fn ago(t: i64) -> String {
+    let d = now_unix() - t;
+    if t <= 0 {
+        "jamais".into()
+    } else if d < 60 {
+        "à l'instant".into()
+    } else if d < 3600 {
+        format!("il y a {} min", d / 60)
+    } else if d < 86_400 {
+        format!("il y a {} h", d / 3600)
+    } else {
+        format!("le {}", format_date(t))
     }
 }
 
