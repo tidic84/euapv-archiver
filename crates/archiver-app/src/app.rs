@@ -2495,14 +2495,14 @@ impl ArchiverApp {
                                     .small()
                                     .primary()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    if this.mcp_save(cx).is_some() {
-                                        this.mcp_edit = false;
-                                        this.notify_ok(
+                                        if this.mcp_save(cx).is_some() {
+                                            this.mcp_edit = false;
+                                            this.notify_ok(
                                             "Paramètres du serveur MCP enregistrés (redémarre-le pour les appliquer).",
                                         );
-                                    }
-                                    cx.notify();
-                                })),
+                                        }
+                                        cx.notify();
+                                    })),
                             ),
                         ),
                 )
