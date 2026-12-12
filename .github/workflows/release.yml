@@ -1,15 +1,12 @@
 name: Release
 
-# Construit l'appli et l'outil en ligne de commande pour Linux, Windows et macOS,
-# puis attache les archives à la release GitHub publiée.
+# Pousser un tag vX.Y.Z suffit : ce workflow compile l'appli et l'outil en ligne
+# de commande pour Linux, Windows et macOS, crée la release GitHub et y attache
+# les archives.
+#   git tag v0.1.0 && git push origin v0.1.0
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag de la release à compléter (ex. v0.1.0)"
-        required: true
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: write
@@ -42,11 +39,11 @@ jobs:
             target: macos-x86_64
             triple: x86_64-apple-darwin
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG || github.sha }}
+          ref: ${{ github.sha }}
       - name: Bibliothèques système de GPUI
         if: runner.os == 'Linux'
         run: |
@@ -65,7 +62,7 @@ jobs:
       - name: Empaqueter (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
-          NAME="euapv-archiver-${TAG:-dev}-${{ matrix.target }}"
+          NAME="euapv-archiver-${TAG}-${{ matrix.target }}"
           mkdir "$NAME"
           cp target/${{ matrix.triple }}/release/euapv-archiver target/${{ matrix.triple }}/release/euapv-cli README.md "$NAME/"
           tar czf "$NAME.tar.gz" "$NAME"
@@ -74,15 +71,31 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = if ($env:TAG) { $env:TAG } else { "dev" }
-          $name = "euapv-archiver-$tag-${{ matrix.target }}"
+          $name = "euapv-archiver-$env:TAG-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target/${{ matrix.triple }}/release/euapv-archiver.exe, target/${{ matrix.triple }}/release/euapv-cli.exe, README.md $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           "ASSET=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Attacher à la release
-        if: env.TAG != ''
-        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    name: Publier la release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Créer la release et attacher les archives
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$ASSET" --clobber --repo "${{ github.repository }}"
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          gh release create "$TAG" dist/* --repo "${{ github.repository }}" \
+            --title "Archiveur e-uapv $TAG" --generate-notes
