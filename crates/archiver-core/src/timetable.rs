@@ -452,6 +452,26 @@ pub fn merged_events(feeds: &[Feed]) -> Vec<Event> {
     events
 }
 
+/// L'export de l'université coupe les noms de matières à 30 caractères (« PROGRAMMATION DES
+/// SYSTÈMES D' »). Quand un seul nom de cours connu (ceux de Moodle) commence pareil, le nom est
+/// complété, sans le code et le semestre (« … (S-E06-0251) - Semestre 5 »).
+pub fn complete_subjects(events: &mut [Event], known: &[String]) {
+    const CUT: usize = 28;
+    for e in events.iter_mut() {
+        if e.subject.chars().count() < CUT {
+            continue;
+        }
+        let start = fold(e.subject.trim_end());
+        let mut matches = known.iter().filter(|name| fold(name).starts_with(&start));
+        if let (Some(name), None) = (matches.next(), matches.next()) {
+            let full = name.split(" (").next().unwrap_or(name).trim();
+            if full.chars().count() > e.subject.trim_end().chars().count() {
+                e.subject = full.to_string();
+            }
+        }
+    }
+}
+
 /// Lundi 0 h (heure murale de Paris) de la semaine qui contient l'instant `utc`.
 pub fn week_of(utc: i64) -> i64 {
     let wall = to_paris(utc);
@@ -745,6 +765,23 @@ END:VCALENDAR\r\n";
             fetched_at: 0,
         };
         assert_eq!(merged_events(&[feed("a"), feed("b")]).len(), 3);
+    }
+
+    #[test]
+    fn completes_cut_subject_names() {
+        let mut events = parse_ics(FEED).unwrap().events;
+        events[0].subject = "PROGRAMMATION DES SYSTÈMES D'".into();
+        events[1].subject = "INTERNET ET LES SERVICES RÉSE".into();
+        let known = vec![
+            "PROGRAMMATION DES SYSTÈMES D'EXPLOITATION (S-E06-0251) - Semestre 5".to_string(),
+            "INTERNET ET LES SERVICES RÉSEAUX (S1)".to_string(),
+            "INTERNET ET LES SERVICES RÉSEAUX (S2)".to_string(),
+        ];
+        complete_subjects(&mut events, &known);
+        assert_eq!(events[0].subject, "PROGRAMMATION DES SYSTÈMES D'EXPLOITATION");
+        // Deux cours possibles : on ne devine pas.
+        assert_eq!(events[1].subject, "INTERNET ET LES SERVICES RÉSE");
+        assert_eq!(events[2].subject, "Férié");
     }
 
     #[test]

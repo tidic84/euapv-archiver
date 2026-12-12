@@ -173,6 +173,8 @@ impl ArchiverApp {
             _subscriptions: subscriptions,
         };
         app.reload_archive();
+        // Les noms de matières coupés par l'export se complètent avec ceux de l'archive.
+        app.tt_events = app.timetable_events(&app.tt_feeds);
         if app.years.is_empty() {
             app.page = Page::Sync;
         }
@@ -574,6 +576,22 @@ impl ArchiverApp {
 
     // ------------------------------------------------------------------ emploi du temps
 
+    /// Les créneaux de tous les calendriers, noms de matières complétés grâce aux cours de
+    /// l'archive (l'export de l'université les coupe à 30 caractères).
+    fn timetable_events(&self, feeds: &[Feed]) -> Vec<Event> {
+        let mut events = timetable::merged_events(feeds);
+        let known: Vec<String> = self
+            .archive
+            .as_ref()
+            .and_then(|a| a.all_courses().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.fullname)
+            .collect();
+        timetable::complete_subjects(&mut events, &known);
+        events
+    }
+
     /// Retélécharge les calendriers (en arrière-plan) ; ceux en échec gardent leur version.
     fn refresh_timetable(&mut self, cx: &mut Context<Self>) {
         if self.tt_loading || self.config.timetable_links.is_empty() {
@@ -592,7 +610,7 @@ impl ArchiverApp {
                     .into_iter()
                     .filter(|f| this.config.timetable_links.contains(&f.link))
                     .collect();
-                this.tt_events = timetable::merged_events(&this.tt_feeds);
+                this.tt_events = this.timetable_events(&this.tt_feeds);
             },
         );
     }
@@ -647,7 +665,7 @@ impl ArchiverApp {
         }
         timetable::forget(link);
         self.tt_feeds.retain(|f| f.link != link);
-        self.tt_events = timetable::merged_events(&self.tt_feeds);
+        self.tt_events = self.timetable_events(&self.tt_feeds);
     }
 
     /// Masque ou réaffiche une matière (option non suivie, cours déjà validé…).
@@ -1859,7 +1877,7 @@ impl ArchiverApp {
     /// La semaine en grille : une colonne par jour (lundi à vendredi), les créneaux placés selon
     /// leur heure, une couleur par matière, la ligne de l'heure actuelle.
     fn render_tt_grid(&self, p: Pal, now: i64) -> AnyElement {
-        const HOUR_PX: f32 = 56.0;
+        const HOUR_PX: f32 = 68.0;
         const HEADER_PX: f32 = 58.0;
         let days = timetable::week_days(&self.tt_events, &self.config.timetable_hidden, self.tt_week);
         let span = |e: &Event| {
@@ -1900,7 +1918,7 @@ impl ArchiverApp {
             })),
         );
 
-        let columns = days.into_iter().map(|(day, list)| {
+        let columns = days.into_iter().enumerate().map(|(day_ix, (day, list))| {
             let is_today = day == today;
             let (all_day, timed): (Vec<Event>, Vec<Event>) = list.into_iter().partition(|e| e.all_day);
             let lanes = timetable::lanes(&timed);
@@ -1962,11 +1980,21 @@ impl ArchiverApp {
                         .text_color(p.muted_fg)
                         .child(e.subject.clone())
                 }))
-                .children(timed.iter().zip(lanes).map(|(e, (lane, lanes))| {
+                .children(timed.iter().zip(lanes).enumerate().map(|(k, (e, (lane, lanes)))| {
                     let (start, end) = span(e);
                     let hue =
                         timetable::palette_hue(color_keys.iter().position(|k| *k == e.subject_key()).unwrap_or(0));
-                    event_block(p, e, hue, y(start), y(end) - y(start), lane, lanes, e.end <= now)
+                    event_block(
+                        p,
+                        e,
+                        day_ix * 100 + k,
+                        hue,
+                        y(start),
+                        y(end) - y(start),
+                        lane,
+                        lanes,
+                        e.end <= now,
+                    )
                 }))
                 .when(is_today && (first * 60..=last * 60).contains(&now_minutes), |d| {
                     d.child(
@@ -2277,7 +2305,18 @@ impl ArchiverApp {
 /// Un créneau dans la grille : placé à son heure, coloré selon sa matière ; côte à côte s'il en
 /// chevauche d'autres (`lane` sur `lanes`), estompé une fois passé. Une évaluation ressort : cadre
 /// et fond rouges, badge « ÉVALUATION », la couleur de sa matière gardée en pastille.
-fn event_block(p: Pal, e: &Event, hue: f32, top: f32, height: f32, lane: usize, lanes: usize, past: bool) -> gpui::Div {
+#[allow(clippy::too_many_arguments)]
+fn event_block(
+    p: Pal,
+    e: &Event,
+    ix: usize,
+    hue: f32,
+    top: f32,
+    height: f32,
+    lane: usize,
+    lanes: usize,
+    past: bool,
+) -> gpui::Stateful<gpui::Div> {
     let accent = gpui::hsla(hue, 0.65, 0.55, 1.0);
     let eval = e.is_evaluation();
     let time = format!(
@@ -2314,9 +2353,24 @@ fn event_block(p: Pal, e: &Event, hue: f32, top: f32, height: f32, lane: usize, 
         .text_sm()
         .font_weight(if eval { FontWeight::BOLD } else { FontWeight::MEDIUM })
         .text_color(p.fg)
-        .line_clamp(2)
+        .line_clamp(3)
         .child(e.subject.clone());
+    let tooltip = {
+        let mut lines = vec![
+            e.subject.clone(),
+            format!("{time} · {}", if e.kind.is_empty() { "—" } else { &e.kind }),
+        ];
+        lines.extend(
+            [&e.room, &e.group, &e.teacher, &e.memo]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .cloned(),
+        );
+        SharedString::from(lines.join("\n"))
+    };
     div()
+        .id(("tt-event", ix))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
         .absolute()
         .top(px(top + 1.0))
         .h(px((height - 2.0).max(20.0)))

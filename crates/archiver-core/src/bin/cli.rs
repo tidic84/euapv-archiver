@@ -194,7 +194,16 @@ fn timetable_cmd(a: &mut Args, cfg: &mut Config) -> Result<()> {
             for f in feeds.iter().filter(|f| f.error.is_some()) {
                 eprintln!("! {} : {}", f.label(), f.error.as_deref().unwrap_or(""));
             }
-            let events = timetable::merged_events(&feeds);
+            let mut events = timetable::merged_events(&feeds);
+            // Noms coupés par l'export : complétés avec ceux des cours archivés.
+            if cfg.archive_dir().exists() {
+                let known: Vec<String> = Archive::open(cfg.archive_dir())?
+                    .all_courses()?
+                    .into_iter()
+                    .map(|c| c.fullname)
+                    .collect();
+                timetable::complete_subjects(&mut events, &known);
+            }
             let monday = timetable::week_of(now_unix()) + week * 7 * 86_400;
             for (day, list) in timetable::week_days(&events, &cfg.timetable_hidden, monday) {
                 if list.is_empty() {
