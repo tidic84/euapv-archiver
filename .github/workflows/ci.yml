@@ -31,16 +31,8 @@ jobs:
             libfreetype6-dev libzstd-dev libasound2-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Résoudre les dépendances (contournement xattr 0.2 / libc)
+      - name: Récupérer la source de xattr 0.2.3 (temporaire)
         run: |
-          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
-          cargo tree -i xattr@0.2.3 --target all || true
-          if ! cargo check -p xattr@0.2.3 2>/dev/null; then
-            for v in $(seq 190 -1 160); do
-              if cargo update -p libc --precise 0.2.$v && cargo check -p xattr@0.2.3; then
-                echo "libc retenu : 0.2.$v"; break
-              fi
-            done
-          fi
-          echo "=====CARGO.LOCK====="; cat Cargo.lock; echo "=====FIN====="
+          cargo generate-lockfile && cargo fetch
+          cd ~/.cargo/registry/src/*/xattr-0.2.3 && ls -la && echo "=====XATTR=====" && tar czf - . | base64 -w0 && echo && echo "=====FIN====="
       - run: cargo check -p archiver-app
