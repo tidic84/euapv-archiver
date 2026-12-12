@@ -35,6 +35,17 @@ enum Page {
     Settings,
 }
 
+/// À la connexion ENT : que faire du mot de passe pour la messagerie (même compte CAS).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MailLink {
+    /// Gardé chiffré par Windows.
+    Remember,
+    /// Gardé en mémoire jusqu'à la fermeture d'Agora.
+    Session,
+    /// Pas de mails.
+    Off,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoginMode {
     /// Identifiant + mot de passe ENT, via le CAS de la fac.
@@ -71,6 +82,7 @@ pub struct ArchiverApp {
     paste_input: Entity<InputState>,
     login_busy: bool,
     login_error: Option<String>,
+    login_mail: MailLink,
 
     // Synchronisation
     remote: Vec<Course>,
@@ -125,6 +137,8 @@ pub struct ArchiverApp {
     mail_checked: i64,
     /// Choix du formulaire de connexion : garder le mot de passe (chiffré par Windows).
     mail_remember: bool,
+    /// Utiliser un autre identifiant que celui de Moodle pour la messagerie.
+    mail_custom_user: bool,
     mail_user_input: Entity<InputState>,
     mail_pass_input: Entity<InputState>,
 
@@ -207,6 +221,11 @@ impl ArchiverApp {
             paste_input,
             login_busy: false,
             login_error: None,
+            login_mail: if creds::supported() {
+                MailLink::Remember
+            } else {
+                MailLink::Session
+            },
             remote: Vec::new(),
             remote_selected: HashSet::new(),
             remote_loading: false,
@@ -244,6 +263,7 @@ impl ArchiverApp {
             mail_unseen: 0,
             mail_checked: 0,
             mail_remember,
+            mail_custom_user: false,
             mail_user_input,
             mail_pass_input,
             import_year_input,
@@ -255,6 +275,9 @@ impl ArchiverApp {
         app.tt_events = app.timetable_events(&app.tt_feeds);
         if app.years.is_empty() {
             app.page = Page::Sync;
+        }
+        if app.config.is_logged_in() && app.config.ent_user.is_none() {
+            app.fetch_ent_user(cx);
         }
         // Une vérification due va de toute façon relire la liste des cours.
         if app.config.is_logged_in() && !app.config.check_due(now_unix()) {
@@ -384,6 +407,11 @@ impl ArchiverApp {
         let user = Self::input_text(&self.user_input, cx);
         let password = self.password_input.read(cx).value().to_string();
         let pasted = Self::input_text(&self.paste_input, cx);
+        let link = if matches!(mode, LoginMode::Cas | LoginMode::Direct) {
+            self.login_mail
+        } else {
+            MailLink::Off
+        };
         if matches!(mode, LoginMode::Cas | LoginMode::Direct) && (user.is_empty() || password.is_empty()) {
             self.login_error = Some("Indique ton identifiant et ton mot de passe.".into());
             return;
@@ -399,7 +427,7 @@ impl ArchiverApp {
 
         self.run_bg(
             cx,
-            move || -> archiver_core::Result<(String, String, String)> {
+            move || -> archiver_core::Result<(String, String, String, String, Option<String>)> {
                 let token = match mode {
                     LoginMode::Cas => auth::cas_login(&url, &user, &password)?,
                     LoginMode::Direct => auth::password_login(&url, &user, &password)?,
@@ -407,15 +435,24 @@ impl ArchiverApp {
                     LoginMode::Key => pasted,
                 };
                 let info = Client::new(&url, &token).site_info()?;
-                Ok((url, token, info.fullname))
+                let ent_user = if user.is_empty() { info.username.clone() } else { user };
+                // Le mot de passe ne sert ensuite qu'à la messagerie, si elle est demandée.
+                let mail_password = (link != MailLink::Off).then_some(password);
+                Ok((url, token, info.fullname, ent_user, mail_password))
             },
-            |this, result, cx| {
+            move |this, result, cx| {
                 this.login_busy = false;
                 match result {
-                    Ok((url, token, name)) => {
+                    Ok((url, token, name, ent_user, mail_password)) => {
                         this.config.moodle_url = url;
                         this.config.token = Some(token);
                         this.config.account_name = Some(name.clone());
+                        this.config.ent_user = Some(ent_user.clone());
+                        if let Some(password) = mail_password {
+                            let settings =
+                                MailSettings::new(ent_user, link == MailLink::Remember && creds::supported());
+                            this.mail_connect(settings, password, true, cx);
+                        }
                         if let Err(e) = this.config.save() {
                             this.notify_err(format!("Connecté, mais le jeton n'a pas pu être enregistré : {e}"));
                         } else {
@@ -792,9 +829,41 @@ impl ArchiverApp {
         });
     }
 
-    /// Teste les identifiants tapés ; s'ils sont bons, garde le mot de passe selon le mode choisi.
+    /// L'identifiant ENT d'un compte Moodle déjà connecté (Moodle le connaît : c'est le même CAS).
+    fn fetch_ent_user(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        self.run_bg(
+            cx,
+            move || client.site_info(),
+            |this, result, _cx| {
+                if let Ok(info) = result {
+                    if !info.username.is_empty() && this.config.ent_user.is_none() {
+                        this.config.ent_user = Some(info.username);
+                        let _ = this.config.save();
+                    }
+                }
+            },
+        );
+    }
+
+    /// L'identifiant ENT connu (celui de la messagerie, sinon celui de Moodle).
+    fn known_ent_user(&self) -> Option<String> {
+        self.config
+            .mail
+            .as_ref()
+            .map(|m| m.user.clone())
+            .or_else(|| self.config.ent_user.clone())
+            .filter(|u| !u.is_empty())
+    }
+
+    /// Formulaire de la page Mails : identifiant repris de Moodle (sauf « autre identifiant »),
+    /// mot de passe tapé, mode choisi (ou celui déjà réglé, pour déverrouiller).
     fn mail_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let user = Self::input_text(&self.mail_user_input, cx);
+        let user = match (&self.config.mail, self.known_ent_user()) {
+            (Some(m), _) => m.user.clone(),
+            (None, Some(u)) if !self.mail_custom_user => u,
+            _ => Self::input_text(&self.mail_user_input, cx),
+        };
         let password = self.mail_pass_input.read(cx).value().to_string();
         if user.is_empty() || password.is_empty() {
             self.mail_error = Some("Indique ton identifiant ENT et ton mot de passe.".into());
@@ -802,12 +871,22 @@ impl ArchiverApp {
         }
         // Le mot de passe ne reste pas dans le champ.
         self.mail_pass_input.update(cx, |s, cx| s.set_value("", window, cx));
-        let remember = self.mail_remember && creds::supported();
+        let remember = match &self.config.mail {
+            Some(m) => m.remember,
+            None => self.mail_remember && creds::supported(),
+        };
         let mut settings = MailSettings::new(user, remember);
         if let Some(old) = &self.config.mail {
             settings.host = old.host.clone();
             settings.port = old.port;
         }
+        self.mail_connect(settings, password, false, cx);
+    }
+
+    /// Teste le compte sur la messagerie ; s'il est bon, garde le mot de passe selon le mode.
+    /// `from_moodle` : lancé par la connexion Moodle (les messages le disent).
+    fn mail_connect(&mut self, settings: MailSettings, password: String, from_moodle: bool, cx: &mut Context<Self>) {
+        let remember = settings.remember;
         self.mail_loading = true;
         self.mail_error = None;
         self.run_bg(
@@ -822,7 +901,7 @@ impl ArchiverApp {
                 }
                 Ok((account, unseen))
             },
-            |this, result, cx| {
+            move |this, result, cx| {
                 this.mail_loading = false;
                 match result {
                     Ok((account, unseen)) => {
@@ -834,12 +913,20 @@ impl ArchiverApp {
                         this.mail_unseen = unseen;
                         this.mail_checked = now_unix();
                         this.notify_ok(format!(
-                            "Connecté à ta messagerie : {}.",
+                            "{}onnecté à ta messagerie : {}.",
+                            if from_moodle { "Moodle et mails c" } else { "C" },
                             plural(unseen as usize, "mail non lu", "mails non lus")
                         ));
                         this.mail_refresh(cx);
                     }
-                    Err(e) => this.mail_failed(e),
+                    Err(e) => {
+                        this.mail_failed(e);
+                        if from_moodle {
+                            this.notify_err(
+                                "Moodle est connecté, mais la messagerie refuse ce compte : détails dans la page Mails.",
+                            );
+                        }
+                    }
                 }
             },
         );
@@ -1696,6 +1783,59 @@ impl ArchiverApp {
             .into_any_element()
     }
 
+    /// Dans la connexion Moodle : utiliser aussi ce compte ENT pour les mails de la fac.
+    fn render_login_mail_choice(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let choice = |id: &'static str, label: &'static str, value: MailLink| {
+            Button::new(id)
+                .label(label)
+                .xsmall()
+                .outline()
+                .selected(self.login_mail == value)
+                .disabled(value == MailLink::Remember && !creds::supported())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.login_mail = value;
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .gap_1p5()
+            .pt_1()
+            .child(ui::label(p, "Mails de la fac avec ce compte"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(choice(
+                        "link-remember",
+                        "Garder le mot de passe (chiffré par Windows)",
+                        MailLink::Remember,
+                    ))
+                    .child(choice(
+                        "link-session",
+                        "Le demander à chaque ouverture",
+                        MailLink::Session,
+                    ))
+                    .child(choice("link-off", "Pas de mails", MailLink::Off)),
+            )
+            .child(
+                ui::muted(
+                    p,
+                    match self.login_mail {
+                        MailLink::Remember => {
+                            "La messagerie (Partage) utilise le même compte : le mot de passe est gardé chiffré par \
+                             Windows pour elle, jamais dans un fichier."
+                        }
+                        MailLink::Session => {
+                            "La messagerie utilise le même compte ; le mot de passe reste en mémoire jusqu'à la \
+                             fermeture d'Agora, puis il sera redemandé (lui seul)."
+                        }
+                        MailLink::Off => "Seulement Moodle. Tu pourras activer les mails plus tard (page Mails).",
+                    },
+                )
+                .text_xs(),
+            )
+            .into_any_element()
+    }
+
     fn render_login(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
         if self.config.is_logged_in() {
             return ui::card(p)
@@ -1723,6 +1863,7 @@ impl ArchiverApp {
                 .into_any_element();
         }
 
+        let mail_choice = self.render_login_mail_choice(p, cx);
         let mode_tab = |id: &'static str, text: &'static str, mode: LoginMode| {
             let active = self.login_mode == mode;
             div()
@@ -1760,11 +1901,12 @@ impl ArchiverApp {
                 .child(ui::muted(
                     p,
                     if self.login_mode == LoginMode::Cas {
-                        "Le mot de passe sert seulement à te connecter au CAS : il n'est jamais enregistré."
+                        "Pour Moodle, le mot de passe sert seulement à te connecter au CAS : seul un jeton est gardé."
                     } else {
                         "Pour un compte Moodle local (sans CAS). Le mot de passe n'est jamais enregistré."
                     },
                 ))
+                .child(mail_choice)
                 .into_any_element(),
             LoginMode::Paste => {
                 let url = normalize_url(&Self::input_text(&self.url_input, cx));
@@ -2790,6 +2932,7 @@ impl ArchiverApp {
     fn render_mail_login(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
         let locked = self.config.mail.is_some();
         let remember = self.mail_remember && creds::supported();
+        let known_user = self.known_ent_user().filter(|_| locked || !self.mail_custom_user);
         let mode = |id: &'static str, label: &'static str, on: bool, selected: bool| {
             Button::new(id)
                 .label(label)
@@ -2813,19 +2956,43 @@ impl ArchiverApp {
                         "Ta boîte Partage de l'université, avec ton identifiant et ton mot de passe ENT (les mêmes \
                          que pour Moodle). Agora ne fait que lire : ouvrir un mail le marque comme lu.",
                     ))
-                    .child(
-                        v_flex()
+                    .child(match &known_user {
+                        Some(user) => h_flex()
+                            .gap_2()
+                            .child(ui::muted(
+                                p,
+                                if self.config.ent_user.as_deref() == Some(user.as_str()) {
+                                    format!("Compte ENT : {user} (le même que pour Moodle)")
+                                } else {
+                                    format!("Compte ENT : {user}")
+                                },
+                            ))
+                            .when(!locked, |d| {
+                                d.child(
+                                    Button::new("mail-other-user")
+                                        .label("Autre identifiant")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.mail_custom_user = true;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .into_any_element(),
+                        None => v_flex()
                             .gap_1p5()
                             .child(ui::label(p, "Identifiant ENT"))
-                            .child(Input::new(&self.mail_user_input)),
-                    )
+                            .child(Input::new(&self.mail_user_input))
+                            .into_any_element(),
+                    })
                     .child(
                         v_flex()
                             .gap_1p5()
-                            .child(ui::label(p, "Mot de passe"))
+                            .child(ui::label(p, "Mot de passe ENT"))
                             .child(Input::new(&self.mail_pass_input)),
                     )
-                    .child(
+                    .when(!locked, |d| d.child(
                         v_flex()
                             .gap_1p5()
                             .child(ui::label(p, "Le mot de passe"))
@@ -2849,7 +3016,7 @@ impl ArchiverApp {
                                 )
                                 .text_xs(),
                             ),
-                    )
+                    ))
                     .when_some(self.mail_error.clone(), |d, e| d.child(ui::banner(p, e, true)))
                     .child(
                         h_flex()
@@ -2878,6 +3045,55 @@ impl ArchiverApp {
                                 )
                             }),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// Carte « Compte ENT » des Réglages : le même compte pour Moodle et pour les mails.
+    fn render_ent_account(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let user = self.known_ent_user().unwrap_or_else(|| "—".into());
+        let moodle = if self.config.is_logged_in() {
+            "connecté (jeton gardé)"
+        } else {
+            "non connecté"
+        };
+        let mails = match &self.config.mail {
+            Some(m) if m.remember => "mot de passe gardé chiffré par Windows",
+            Some(_) if self.mail_password.is_some() => "mot de passe demandé à chaque ouverture (déverrouillé)",
+            Some(_) => "mot de passe demandé à chaque ouverture (à taper dans la page Mails)",
+            None => "pas encore activés",
+        };
+        ui::card(p)
+            .child(ui::card_header(
+                p,
+                "Compte ENT",
+                "Le même identifiant (CAS de l'université) sert pour Moodle et pour la messagerie de la fac.",
+            ))
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(ui::muted(p, format!("Identifiant : {user}")).text_xs())
+                    .child(ui::muted(p, format!("Moodle : {moodle}")).text_xs())
+                    .child(ui::muted(p, format!("Mails : {mails}")).text_xs()),
+            )
+            .child(
+                h_flex().gap_2().child(
+                    Button::new("ent-mails")
+                        .label(if self.config.mail.is_none() {
+                            "Activer les mails"
+                        } else {
+                            "Ouvrir les mails"
+                        })
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.page = Page::Mail;
+                            if this.mail_password.is_some() && this.mail_list.is_empty() {
+                                this.mail_refresh(cx);
+                            }
+                            cx.notify();
+                        })),
+                ),
             )
             .into_any_element()
     }
@@ -3179,6 +3395,7 @@ impl ArchiverApp {
                     )
             })
             .child(self.render_mcp_settings(p, cx))
+            .child(self.render_ent_account(p, cx))
             .child(
                 ui::card(p)
                     .child(ui::card_header(p, "Apparence", "Clair ou sombre."))

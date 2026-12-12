@@ -18,6 +18,9 @@ pub struct Config {
     /// Jeton d'API Moodle (service moodle_mobile_app).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Identifiant ENT (CAS de l'université) : le même pour Moodle et pour la messagerie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ent_user: Option<String>,
     /// Nom affiché du compte connecté.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_name: Option<String>,
