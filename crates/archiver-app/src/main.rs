@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Archiveur e-uapv : appli de bureau en Rust (GPUI + gpui-component, style shadcn).
 
 mod app;
