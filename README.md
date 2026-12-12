@@ -20,7 +20,8 @@ C'est la première brique d'un futur ENT personnel (cours par année, emploi du 
   jusqu'à ce que tu ouvres le cours. Désactivable dans **Réglages**.
 - **Emploi du temps** : colle le lien iCal (.ics) de ton emploi du temps, copié depuis
   edt.univ-avignon.fr (pas de connexion ENT). Semaine par semaine, lisible hors ligne, mis à
-  jour au lancement puis toutes les heures. Dans **Mes cours**, décoche ce que tu ne suis pas
+  jour au lancement puis toutes les heures, du lundi au vendredi en grille horaire. Le bouton
+  **Personnaliser** permet de décocher ce que tu ne suis pas
   (options non choisies, cours déjà validés…). Tu peux ajouter plusieurs liens, par exemple
   celui d'une autre promo si tu redoubles, et n'y garder que tes cours.
 - **Parcourir** : les années dans la barre latérale, une fiche par cours, les fichiers

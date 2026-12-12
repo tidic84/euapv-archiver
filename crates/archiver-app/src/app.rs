@@ -95,6 +95,8 @@ pub struct ArchiverApp {
     /// Dernière mise à jour des calendriers (la plus ancienne), 0 si jamais.
     tt_refreshed: i64,
     tt_link_input: Entity<InputState>,
+    /// Panneau « Personnaliser » ouvert (matières, calendriers).
+    tt_customize: bool,
 
     // Réglages
     import_year_input: Entity<InputState>,
@@ -165,6 +167,7 @@ impl ArchiverApp {
             tt_loading: false,
             tt_refreshed,
             tt_link_input,
+            tt_customize: false,
             import_year_input,
             busy: false,
             _subscriptions: subscriptions,
@@ -1718,145 +1721,281 @@ impl ArchiverApp {
             return v_flex()
                 .gap_5()
                 .max_w(px(760.))
+                .child(ui::empty_state(
+                    p,
+                    "Ton emploi du temps, ici",
+                    "Colle ci-dessous le lien iCal de ton emploi du temps, copié depuis edt.univ-avignon.fr.",
+                ))
                 .child(self.render_tt_links(p, cx))
                 .into_any_element();
         }
-        const DAY: i64 = 86_400;
+        const WEEK: i64 = 7 * 86_400;
         let now = now_unix();
         let this_week = timetable::week_of(now);
-        let today = {
-            let wall = timetable::to_paris(now);
-            wall - wall.rem_euclid(DAY)
-        };
-        let days = timetable::week_days(&self.tt_events, &self.config.timetable_hidden, self.tt_week);
-        let empty_week = days.iter().all(|(_, list)| list.is_empty());
-        // Le week-end n'apparaît que s'il s'y passe quelque chose.
-        let columns = days
-            .into_iter()
-            .enumerate()
-            .filter(|(i, (_, list))| *i < 5 || !list.is_empty())
-            .map(|(_, (day, list))| {
-                let is_today = day == today;
-                let none = list.is_empty();
-                v_flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_1()
-                            .text_sm()
-                            .font_weight(if is_today {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_today { p.fg } else { p.muted_fg })
-                            .child(if is_today {
-                                format!("{} · aujourd'hui", timetable::format_day(day))
-                            } else {
-                                timetable::format_day(day)
-                            }),
-                    )
-                    .children(list.iter().map(|e| event_card(p, e, now)))
-                    .when(none, |d| {
-                        d.child(div().px_1().text_xs().text_color(p.muted_fg).child("—"))
-                    })
-            });
-
+        let week = self.tt_week;
+        let hidden = self.config.timetable_hidden.len();
         let feeds_error = self.tt_feeds.iter().any(|f| f.error.is_some());
         let status = if self.tt_loading {
             "Mise à jour…".to_string()
-        } else if feeds_error {
-            "Mise à jour impossible (voir Calendriers)".to_string()
         } else {
             format!("Mis à jour {}", ago(self.tt_refreshed))
         };
-        let week = self.tt_week;
-        v_flex()
-            .gap_5()
+        let customize_label = match (self.tt_customize, hidden) {
+            (true, _) => "Terminé".to_string(),
+            (false, 0) => "Personnaliser".to_string(),
+            (false, n) => format!("Personnaliser · {n} masquée{}", if n > 1 { "s" } else { "" }),
+        };
+        let customize = Button::new("tt-customize")
+            .label(customize_label)
+            .small()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.tt_customize = !this.tt_customize;
+                cx.notify();
+            }));
+        let customize = if self.tt_customize {
+            customize.primary()
+        } else {
+            customize.outline()
+        };
+
+        let toolbar = h_flex()
+            .gap_2()
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("tt-prev")
-                            .label("←")
-                            .outline()
-                            .small()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.tt_week -= 7 * DAY;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("tt-today")
-                            .label("Cette semaine")
-                            .outline()
-                            .small()
-                            .disabled(week == this_week)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.tt_week = this_week;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("tt-next")
-                            .label("→")
-                            .outline()
-                            .small()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.tt_week += 7 * DAY;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .pl_2()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.fg)
-                            .child(format!(
-                                "Semaine du {} au {}",
-                                timetable::format_day(week),
-                                timetable::format_day(week + 6 * DAY)
-                            )),
-                    )
-                    .child(div().flex_1())
-                    .child(ui::muted(p, status).text_xs())
-                    .child(
-                        Button::new("tt-refresh")
-                            .label("Actualiser")
-                            .ghost()
-                            .small()
-                            .loading(self.tt_loading)
-                            .disabled(self.tt_loading)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.refresh_timetable(cx);
-                                cx.notify();
-                            })),
-                    ),
+                Button::new("tt-prev")
+                    .label("‹")
+                    .outline()
+                    .small()
+                    .tooltip("Semaine précédente")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.tt_week -= WEEK;
+                        cx.notify();
+                    })),
             )
-            .child(if empty_week {
-                ui::empty_state(
-                    p,
-                    "Rien cette semaine",
-                    "Aucun cours affiché : vacances, ou matières masquées dans « Mes cours ».",
-                )
+            .child(
+                Button::new("tt-next")
+                    .label("›")
+                    .outline()
+                    .small()
+                    .tooltip("Semaine suivante")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.tt_week += WEEK;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("tt-today")
+                    .label("Aujourd'hui")
+                    .outline()
+                    .small()
+                    .disabled(week == this_week)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.tt_week = this_week;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .pl_2()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.fg)
+                    .child(timetable::format_week(week)),
+            )
+            .child(div().flex_1())
+            .child(ui::muted(p, status).text_xs())
+            .child(
+                Button::new("tt-refresh")
+                    .label("Actualiser")
+                    .ghost()
+                    .small()
+                    .loading(self.tt_loading)
+                    .disabled(self.tt_loading)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.refresh_timetable(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(customize);
+
+        let body = if self.tt_customize {
+            v_flex()
+                .gap_5()
+                .max_w(px(760.))
+                .child(self.render_tt_subjects(p, now, cx))
+                .child(self.render_tt_links(p, cx))
                 .into_any_element()
-            } else {
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap_3()
-                    .children(columns)
-                    .into_any_element()
+        } else {
+            self.render_tt_grid(p, now)
+        };
+        v_flex()
+            .gap_4()
+            .child(toolbar)
+            .when(feeds_error && !self.tt_customize, |d| {
+                d.child(ui::banner(
+                    p,
+                    "Un calendrier n'a pas pu être mis à jour : sa dernière version reste affichée \
+                     (détails dans Personnaliser).",
+                    true,
+                ))
+            })
+            .child(body)
+            .into_any_element()
+    }
+
+    /// La semaine en grille : une colonne par jour (lundi à vendredi), les créneaux placés selon
+    /// leur heure, une couleur par matière, la ligne de l'heure actuelle.
+    fn render_tt_grid(&self, p: Pal, now: i64) -> AnyElement {
+        const HOUR_PX: f32 = 56.0;
+        const HEADER_PX: f32 = 58.0;
+        let days = timetable::week_days(&self.tt_events, &self.config.timetable_hidden, self.tt_week);
+        let span = |e: &Event| {
+            let start = timetable::minutes_of_day(timetable::to_paris(e.start));
+            let end = timetable::minutes_of_day(timetable::to_paris(e.end));
+            (start, if end <= start { 24 * 60 } else { end })
+        };
+        // Les heures affichées : 8 h à 18 h au moins, élargies aux cours de la semaine.
+        let (mut first, mut last) = (8, 18);
+        for e in days.iter().flat_map(|(_, list)| list.iter()).filter(|e| !e.all_day) {
+            let (start, end) = span(e);
+            first = first.min(start / 60);
+            last = last.max((end + 59) / 60);
+        }
+        let first = first.max(6);
+        let last = last.clamp(first + 1, 24);
+        let height = (last - first) as f32 * HOUR_PX;
+        let y = move |minutes: i64| ((minutes - first * 60) as f32 / 60.0 * HOUR_PX).clamp(0.0, height);
+        let wall_now = timetable::to_paris(now);
+        let today = wall_now - wall_now.rem_euclid(86_400);
+        let now_minutes = timetable::minutes_of_day(wall_now);
+        let empty = days.iter().all(|(_, list)| list.is_empty());
+        // Une couleur par matière, dans l'ordre alphabétique : stable d'une semaine à l'autre.
+        let color_keys: Vec<String> = timetable::subjects(&self.tt_events, &[], 0)
+            .into_iter()
+            .map(|s| s.key)
+            .collect();
+
+        let gutter = v_flex().w(px(48.)).flex_none().child(div().h(px(HEADER_PX))).child(
+            div().relative().h(px(height)).children((first..last).map(|h| {
+                div()
+                    .absolute()
+                    .top(px((h - first) as f32 * HOUR_PX - 7.0))
+                    .right(px(8.))
+                    .text_xs()
+                    .text_color(p.muted_fg)
+                    .child(format!("{h:02}:00"))
+            })),
+        );
+
+        let columns = days.into_iter().map(|(day, list)| {
+            let is_today = day == today;
+            let (all_day, timed): (Vec<Event>, Vec<Event>) = list.into_iter().partition(|e| e.all_day);
+            let lanes = timetable::lanes(&timed);
+            let (_, _, day_number) = archiver_core::util::ymd_from_unix(day);
+            let header = v_flex()
+                .h(px(HEADER_PX))
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_today { p.fg } else { p.muted_fg })
+                        .child(timetable::weekday_name(day).to_uppercase()),
+                )
+                .child(
+                    div()
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(is_today, |d| d.bg(p.primary).text_color(p.primary_fg))
+                        .when(!is_today, |d| d.text_color(p.fg))
+                        .child(day_number.to_string()),
+                );
+            let body = div()
+                .relative()
+                .h(px(height))
+                .border_l_1()
+                .border_color(p.border)
+                .when(is_today, |d| d.bg(p.muted.opacity(0.35)))
+                .children((1..last - first).map(|i| {
+                    div()
+                        .absolute()
+                        .top(px(i as f32 * HOUR_PX))
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(p.border.opacity(0.6))
+                }))
+                // Jour férié, vacances : toute la colonne, en grisé.
+                .children(all_day.iter().map(|e| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(p.muted.opacity(0.8))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_fg)
+                        .child(e.subject.clone())
+                }))
+                .children(timed.iter().zip(lanes).map(|(e, (lane, lanes))| {
+                    let (start, end) = span(e);
+                    let hue =
+                        timetable::palette_hue(color_keys.iter().position(|k| *k == e.subject_key()).unwrap_or(0));
+                    event_block(p, e, hue, y(start), y(end) - y(start), lane, lanes, e.end <= now)
+                }))
+                .when(is_today && (first * 60..=last * 60).contains(&now_minutes), |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(y(now_minutes) - 1.0))
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(p.danger)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(-4.))
+                                    .top(px(-3.))
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(p.danger),
+                            ),
+                    )
+                });
+            v_flex().flex_1().min_w(px(0.)).child(header).child(body)
+        });
+
+        v_flex()
+            .gap_2()
+            .when(empty, |d| {
+                d.child(ui::muted(
+                    p,
+                    "Aucun cours cette semaine : vacances, ou matières masquées dans Personnaliser.",
+                ))
             })
             .child(
-                v_flex()
-                    .gap_5()
-                    .max_w(px(760.))
-                    .child(self.render_tt_subjects(p, now, cx))
-                    .child(self.render_tt_links(p, cx)),
+                div()
+                    .w_full()
+                    .pt_1()
+                    .pb_3()
+                    .pr_3()
+                    .rounded(p.radius_lg)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.bg)
+                    .child(h_flex().w_full().items_start().child(gutter).children(columns)),
             )
             .into_any_element()
     }
@@ -2121,50 +2260,79 @@ impl ArchiverApp {
     }
 }
 
-/// Un créneau dans sa colonne : horaire, matière, type et salle, groupe et enseignant.
-fn event_card(p: Pal, e: &Event, now: i64) -> gpui::Div {
-    let past = e.end <= now;
-    let time = if e.all_day {
-        "Toute la journée".to_string()
-    } else {
-        format!(
-            "{} – {}",
-            timetable::format_hm(timetable::to_paris(e.start)),
-            timetable::format_hm(timetable::to_paris(e.end))
-        )
-    };
+/// Un créneau dans la grille : placé à son heure, coloré selon sa matière ; côte à côte s'il en
+/// chevauche d'autres (`lane` sur `lanes`), estompé une fois passé.
+fn event_block(p: Pal, e: &Event, hue: f32, top: f32, height: f32, lane: usize, lanes: usize, past: bool) -> gpui::Div {
+    let accent = gpui::hsla(hue, 0.65, 0.55, 1.0);
+    let time = format!(
+        "{} – {}",
+        timetable::format_hm(timetable::to_paris(e.start)),
+        timetable::format_hm(timetable::to_paris(e.end))
+    );
+    let detail: Vec<&str> = [e.kind.as_str(), e.room.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
     let who: Vec<&str> = [e.group.as_str(), e.teacher.as_str()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
-    v_flex()
-        .w_full()
-        .gap_1()
-        .p_2()
-        .rounded(p.radius)
-        .border_1()
-        .border_color(p.border)
-        .bg(p.bg)
-        .child(div().text_xs().text_color(p.muted_fg).child(time))
+    let width = 1.0 / lanes.max(1) as f32;
+    div()
+        .absolute()
+        .top(px(top + 1.0))
+        .h(px((height - 2.0).max(20.0)))
+        .left(gpui::relative(lane as f32 * width))
+        .w(gpui::relative(width))
+        .px_1()
         .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if past { p.muted_fg } else { p.fg })
-                .child(e.subject.clone()),
+            v_flex()
+                .size_full()
+                .overflow_hidden()
+                .gap_0p5()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .border_l_4()
+                .border_color(accent)
+                .bg(gpui::hsla(hue, 0.6, 0.5, 0.16))
+                .when(past, |d| d.opacity(0.5))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(accent)
+                        .child(time),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.fg)
+                        .line_clamp(2)
+                        .child(e.subject.clone()),
+                )
+                .when(!detail.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(p.muted_fg)
+                            .line_clamp(1)
+                            .child(detail.join(" · ")),
+                    )
+                })
+                .when(!who.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(p.muted_fg)
+                            .line_clamp(1)
+                            .child(who.join(" · ")),
+                    )
+                }),
         )
-        .when(!e.kind.is_empty() || !e.room.is_empty(), |d| {
-            d.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .when(!e.kind.is_empty(), |d| d.child(ui::badge(p, e.kind.clone())))
-                    .when(!e.room.is_empty(), |d| d.child(ui::badge(p, e.room.clone()))),
-            )
-        })
-        .when(!who.is_empty(), |d| {
-            d.child(div().text_xs().text_color(p.muted_fg).child(who.join(" · ")))
-        })
 }
 
 /// « 1 nouveau », « 3 nouveaux ».

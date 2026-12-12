@@ -417,11 +417,17 @@ pub fn forget(link: &str) {
     let _ = fs::remove_file(cache_file(link));
 }
 
-/// Tous les créneaux des calendriers, sans doublon (même créneau dans deux promos), triés.
+/// Le créneau tombe-t-il en semaine ? Les cours du samedi et du dimanche ne sont pas montrés.
+fn on_weekday(e: &Event) -> bool {
+    e.all_day || weekday(to_paris(e.start)) < 5
+}
+
+/// Tous les créneaux des calendriers, du lundi au vendredi, sans doublon (même créneau dans deux
+/// promos), triés.
 pub fn merged_events(feeds: &[Feed]) -> Vec<Event> {
     let mut events: Vec<Event> = Vec::new();
     for cal in feeds.iter().filter_map(|f| f.calendar.as_ref()) {
-        for e in &cal.events {
+        for e in cal.events.iter().filter(|e| on_weekday(e)) {
             let duplicate = events.iter().any(|x| {
                 (x.start, x.end) == (e.start, e.end)
                     && ((!e.uid.is_empty() && x.uid == e.uid) || x.summary == e.summary)
@@ -442,10 +448,10 @@ pub fn week_of(utc: i64) -> i64 {
     midnight - i64::from(weekday(midnight)) * DAY
 }
 
-/// Les 7 jours de la semaine qui commence au lundi `monday` (heure murale), avec leurs créneaux
-/// visibles (matières masquées retirées).
+/// Les 5 jours (lundi à vendredi) de la semaine qui commence au lundi `monday` (heure murale),
+/// avec leurs créneaux visibles (matières masquées retirées).
 pub fn week_days(events: &[Event], hidden: &[String], monday: i64) -> Vec<(i64, Vec<Event>)> {
-    (0..7)
+    (0..5)
         .map(|i| {
             let day = monday + i * DAY;
             let list = events
@@ -506,6 +512,85 @@ pub fn subjects(events: &[Event], hidden: &[String], now: i64) -> Vec<Subject> {
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
+}
+
+/// Place des créneaux d'une journée (triés) qui se chevauchent : pour chacun, (colonne, nombre de
+/// colonnes de son groupe). Les créneaux sans chevauchement prennent toute la largeur.
+pub fn lanes(events: &[Event]) -> Vec<(usize, usize)> {
+    let mut out = vec![(0, 1); events.len()];
+    let mut i = 0;
+    while i < events.len() {
+        // Un groupe : créneaux qui se chevauchent de proche en proche.
+        let mut group_end = events[i].end;
+        let mut j = i + 1;
+        while j < events.len() && events[j].start < group_end {
+            group_end = group_end.max(events[j].end);
+            j += 1;
+        }
+        let mut lane_ends: Vec<i64> = Vec::new();
+        for k in i..j {
+            let lane = match lane_ends.iter().position(|end| *end <= events[k].start) {
+                Some(l) => l,
+                None => {
+                    lane_ends.push(0);
+                    lane_ends.len() - 1
+                }
+            };
+            lane_ends[lane] = events[k].end;
+            out[k].0 = lane;
+        }
+        for slot in &mut out[i..j] {
+            slot.1 = lane_ends.len();
+        }
+        i = j;
+    }
+    out
+}
+
+/// Teinte (0 à 1) de la n-ième matière : des couleurs bien distinctes pour les 12 premières.
+pub fn palette_hue(index: usize) -> f32 {
+    const HUES: [f32; 12] = [
+        210.0, 150.0, 30.0, 280.0, 350.0, 185.0, 45.0, 115.0, 250.0, 15.0, 320.0, 85.0,
+    ];
+    HUES[index % HUES.len()] / 360.0
+}
+
+/// Minutes depuis minuit (heure murale).
+pub fn minutes_of_day(wall: i64) -> i64 {
+    wall.rem_euclid(DAY) / 60
+}
+
+/// « Lun. », « Mar. »… d'une heure murale.
+pub fn weekday_name(wall: i64) -> &'static str {
+    ["Lun.", "Mar.", "Mer.", "Jeu.", "Ven.", "Sam.", "Dim."][weekday(wall) as usize]
+}
+
+/// « 14 – 18 décembre 2026 » pour la semaine (lundi à vendredi) du lundi `monday`.
+pub fn format_week(monday: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
+    ];
+    let (y1, m1, d1) = ymd_from_unix(monday);
+    let (y2, m2, d2) = ymd_from_unix(monday + 4 * DAY);
+    let month = |m: u32| MONTHS[(m - 1) as usize];
+    if (y1, m1) == (y2, m2) {
+        format!("{d1} – {d2} {} {y1}", month(m1))
+    } else if y1 == y2 {
+        format!("{d1} {} – {d2} {} {y1}", month(m1), month(m2))
+    } else {
+        format!("{d1} {} {y1} – {d2} {} {y2}", month(m1), month(m2))
+    }
 }
 
 /// « 08:30 » d'une heure murale.
@@ -607,8 +692,18 @@ END:VCALENDAR\r\n";
         let events = parse_ics(FEED).unwrap().events;
         let monday = week_of(unix_from_ymd(2026, 12, 16) + 12 * 3600);
         assert_eq!(format_day(monday), "lun. 14/12");
+        assert_eq!(format_week(monday), "14 – 18 décembre 2026");
+        assert_eq!(
+            format_week(unix_from_ymd(2026, 12, 28)),
+            "28 décembre 2026 – 1 janvier 2027"
+        );
+        assert_eq!(
+            format_week(unix_from_ymd(2026, 11, 30)),
+            "30 novembre – 4 décembre 2026"
+        );
         let days = week_days(&events, &[], monday);
-        assert_eq!(days.len(), 7);
+        assert_eq!(days.len(), 5);
+        assert_eq!(weekday_name(days[4].0), "Ven.");
         assert_eq!(days[0].1.len(), 1);
         assert_eq!(days[1].1.len(), 1);
         // L'option masquée disparaît de la semaine.
@@ -617,7 +712,7 @@ END:VCALENDAR\r\n";
         // Le férié tombe le vendredi de la semaine suivante.
         let next = week_days(&events, &[], monday + 7 * DAY);
         assert_eq!(next[4].1.len(), 1);
-        assert!(next[3].1.is_empty() && next[5].1.is_empty());
+        assert!(next[3].1.is_empty());
 
         let subjects = subjects(&events, &hidden, 0);
         let names: Vec<(&str, bool)> = subjects.iter().map(|s| (s.name.as_str(), s.hidden)).collect();
@@ -634,5 +729,45 @@ END:VCALENDAR\r\n";
             fetched_at: 0,
         };
         assert_eq!(merged_events(&[feed("a"), feed("b")]).len(), 3);
+    }
+
+    #[test]
+    fn no_weekend_classes() {
+        let mut cal = parse_ics(FEED).unwrap();
+        let mut saturday = cal.events[0].clone();
+        saturday.uid = "samedi".into();
+        saturday.start = unix_from_ymd(2026, 12, 19) + 9 * 3600;
+        saturday.end = saturday.start + 7200;
+        cal.events.push(saturday);
+        let feed = Feed {
+            link: "a".into(),
+            calendar: Some(cal),
+            error: None,
+            fetched_at: 0,
+        };
+        let events = merged_events(&[feed]);
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e.uid != "samedi"));
+    }
+
+    #[test]
+    fn overlapping_slots_share_the_width() {
+        let slot = |start: i64, end: i64| Event {
+            uid: String::new(),
+            start,
+            end,
+            all_day: false,
+            summary: String::new(),
+            subject: String::new(),
+            kind: String::new(),
+            group: String::new(),
+            teacher: String::new(),
+            room: String::new(),
+        };
+        // 8-10 et 9-11 se chevauchent ; 10-12 reprend la colonne libérée ; 14-15 est seul.
+        let day = vec![slot(8, 10), slot(9, 11), slot(10, 12), slot(14, 15)];
+        assert_eq!(lanes(&day), vec![(0, 2), (1, 2), (0, 2), (0, 1)]);
+        assert_ne!(palette_hue(0), palette_hue(1));
+        assert_eq!(palette_hue(0), palette_hue(12));
     }
 }
