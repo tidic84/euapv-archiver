@@ -31,6 +31,12 @@ pub struct Config {
     /// Dernière vérification des nouveautés (Unix), 0 si jamais.
     #[serde(default)]
     pub last_check: i64,
+    /// Liens iCal de l'emploi du temps (export de edt.univ-avignon.fr), un par promo suivie.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timetable_links: Vec<String>,
+    /// Matières masquées de l'emploi du temps (nom sans accents ni majuscules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timetable_hidden: Vec<String>,
 }
 
 impl Config {

@@ -8,9 +8,10 @@ use std::sync::Mutex;
 
 use archiver_core::moodle::{auth, Client};
 use archiver_core::sync::{sync_courses, Progress};
+use archiver_core::timetable;
 use archiver_core::transfer::{export, import_file, import_plain_folder, Scope};
 use archiver_core::updates::{check_courses, sync_news, CourseState};
-use archiver_core::util::{fold, format_date, format_size};
+use archiver_core::util::{fold, format_date, format_size, now_unix};
 use archiver_core::{AcademicYear, Archive, Config, Error, Result};
 
 const HELP: &str = "\
@@ -27,7 +28,12 @@ Commandes :
   update [--year 2025-2026]
                            Récupérer seulement les fichiers nouveaux ou modifiés des cours
                            déjà archivés dans l'année
-  list                    Ce que contient l'archive
+  timetable [--week N]     Emploi du temps de la semaine (N : décalage, ex. 1 = la suivante)
+  timetable add LIEN       Ajouter un lien iCal (export de edt.univ-avignon.fr)
+  timetable remove N       Retirer le lien n° N
+  timetable subjects       Matières de l'emploi du temps (masquées ou non)
+  timetable hide|show NOM  Masquer ou réafficher une matière (option non suivie…)
+  list                     Ce que contient l'archive
   export FICHIER.euapv [--year 2025-2026]
                            Exporter l'archive (ou une année)
   import CHEMIN [--year 2025-2026]
@@ -114,6 +120,108 @@ fn client(cfg: &Config) -> Result<Client> {
         return Err(Error::Login("pas connecté : lance d'abord `euapv-cli login`".into()));
     }
     Ok(Client::new(&cfg.moodle_url, cfg.token.as_deref().unwrap_or("")))
+}
+
+fn timetable_cmd(a: &mut Args, cfg: &mut Config) -> Result<()> {
+    let week: i64 = match a.value("--week") {
+        Some(w) => w
+            .parse()
+            .map_err(|_| Error::Timetable(format!("--week attend un nombre, pas « {w} »")))?,
+        None => 0,
+    };
+    let sub = if a.rest.is_empty() {
+        String::new()
+    } else {
+        a.rest.remove(0)
+    };
+    let arg = a.rest.join(" ");
+    match sub.as_str() {
+        "add" => {
+            if arg.is_empty() {
+                return Err(Error::Timetable("indique le lien iCal".into()));
+            }
+            let cal = timetable::parse_ics(&timetable::fetch_ics(&arg)?)?;
+            if !cfg.timetable_links.contains(&arg) {
+                cfg.timetable_links.push(arg.clone());
+                cfg.save()?;
+            }
+            timetable::refresh(&cfg.timetable_links);
+            println!("Ajouté : {} ({} créneaux).", cal.name, cal.events.len());
+        }
+        "remove" => {
+            let n: usize = arg.parse().unwrap_or(0);
+            if n == 0 || n > cfg.timetable_links.len() {
+                return Err(Error::Timetable(
+                    "numéro de lien inconnu (voir `timetable subjects`)".into(),
+                ));
+            }
+            let link = cfg.timetable_links.remove(n - 1);
+            timetable::forget(&link);
+            cfg.save()?;
+            println!("Lien n° {n} retiré.");
+        }
+        "subjects" => {
+            let feeds = timetable::refresh(&cfg.timetable_links);
+            for (i, f) in feeds.iter().enumerate() {
+                let err = f.error.as_deref().map(|e| format!("  (! {e})")).unwrap_or_default();
+                println!("Lien n° {} : {}{err}", i + 1, f.label());
+            }
+            let events = timetable::merged_events(&feeds);
+            for s in timetable::subjects(&events, &cfg.timetable_hidden, now_unix()) {
+                println!(
+                    "  [{}] {}  ({}, {} à venir)",
+                    if s.hidden { " " } else { "x" },
+                    s.name,
+                    s.kinds.join("/"),
+                    s.upcoming
+                );
+            }
+        }
+        "hide" | "show" => {
+            let key = timetable::subject_key(&arg);
+            cfg.timetable_hidden.retain(|k| *k != key);
+            if sub == "hide" {
+                cfg.timetable_hidden.push(key);
+            }
+            cfg.save()?;
+            println!("{} : {arg}", if sub == "hide" { "Masquée" } else { "Affichée" });
+        }
+        "" => {
+            if cfg.timetable_links.is_empty() {
+                return Err(Error::Timetable("aucun lien : `euapv-cli timetable add LIEN`".into()));
+            }
+            let feeds = timetable::refresh(&cfg.timetable_links);
+            for f in feeds.iter().filter(|f| f.error.is_some()) {
+                eprintln!("! {} : {}", f.label(), f.error.as_deref().unwrap_or(""));
+            }
+            let events = timetable::merged_events(&feeds);
+            let monday = timetable::week_of(now_unix()) + week * 7 * 86_400;
+            for (day, list) in timetable::week_days(&events, &cfg.timetable_hidden, monday) {
+                if list.is_empty() {
+                    continue;
+                }
+                println!("\n{}", timetable::format_day(day));
+                for e in list {
+                    let when = if e.all_day {
+                        "journée     ".to_string()
+                    } else {
+                        format!(
+                            "{}-{}",
+                            timetable::format_hm(timetable::to_paris(e.start)),
+                            timetable::format_hm(timetable::to_paris(e.end))
+                        )
+                    };
+                    let extra: Vec<&str> = [e.kind.as_str(), e.room.as_str(), e.group.as_str()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    println!("  {when}  {}  {}", e.subject, extra.join(" · "));
+                }
+            }
+        }
+        other => return Err(Error::Timetable(format!("« {other} » : voir --help"))),
+    }
+    Ok(())
 }
 
 fn run(args: Vec<String>) -> Result<()> {
@@ -240,6 +348,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 println!("\nRécupéré : {}", r.summary());
             }
         }
+        "timetable" => timetable_cmd(&mut a, &mut cfg)?,
         "list" => {
             let archive = Archive::open(&archive_dir)?;
             for y in archive.years()? {

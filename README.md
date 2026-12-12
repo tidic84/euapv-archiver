@@ -18,6 +18,11 @@ C'est la première brique d'un futur ENT personnel (cours par année, emploi du 
   l'app mobile : une requête par cours, plus une lecture du cours seulement s'il a bougé) et
   récupère tout seule les fichiers nouveaux ou modifiés. Ils portent un badge **nouveau**
   jusqu'à ce que tu ouvres le cours. Désactivable dans **Réglages**.
+- **Emploi du temps** : colle le lien iCal (.ics) de ton emploi du temps, copié depuis
+  edt.univ-avignon.fr (pas de connexion ENT). Semaine par semaine, lisible hors ligne, mis à
+  jour au lancement puis toutes les heures. Dans **Mes cours**, décoche ce que tu ne suis pas
+  (options non choisies, cours déjà validés…). Tu peux ajouter plusieurs liens, par exemple
+  celui d'une autre promo si tu redoubles, et n'y garder que tes cours.
 - **Parcourir** : les années dans la barre latérale, une fiche par cours, les fichiers
   rangés par section. Un clic ouvre le fichier avec l'appli du système.
 - **Exporter** : toute l'archive, une année ou un seul cours, dans un fichier `.euapv`.
@@ -100,6 +105,9 @@ euapv-cli login --url https://ADRESSE-DU-MOODLE
 euapv-cli sync --year 2025-2026
 euapv-cli check                             # ce qui a changé sur Moodle, sans télécharger
 euapv-cli update                            # récupère seulement les nouveautés
+euapv-cli timetable add LIEN-ICAL           # emploi du temps
+euapv-cli timetable --week 1                # la semaine prochaine
+euapv-cli timetable hide "option robotique" # masquer une matière
 euapv-cli export ~/archive.euapv
 euapv-cli import ~/archive-d-un-ami.euapv
 euapv-cli import ~/cours --year 2024-2025   # un ancien dossier de moodle_fetch.py
@@ -114,6 +122,7 @@ crates/
     src/archive.rs   archive par année, manifestes, ajout sans écrasement
     src/sync.rs      Moodle → archive
     src/updates.rs   nouveautés : ce qui a changé, puis seulement les fichiers manquants
+    src/timetable.rs emploi du temps : lecture iCal, heure de Paris, matières masquées
     src/transfer.rs  export .euapv, import additif
     src/year.rs      année universitaire (bascule en août)
     src/bin/cli.rs   euapv-cli

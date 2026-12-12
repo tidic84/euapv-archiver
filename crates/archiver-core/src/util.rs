@@ -30,6 +30,23 @@ pub fn ymd_from_unix(secs: i64) -> (i32, u32, u32) {
     (y as i32, m, d)
 }
 
+/// Instant Unix du jour donné à 0 h UTC (inverse de [`ymd_from_unix`]).
+/// Algorithme « days_from_civil » de Howard Hinnant.
+pub fn unix_from_ymd(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(m);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468) * 86_400
+}
+
+/// Jour de la semaine d'un instant : 0 = lundi … 6 = dimanche.
+pub fn weekday(secs: i64) -> u32 {
+    (secs.div_euclid(86_400) + 3).rem_euclid(7) as u32
+}
+
 /// Date lisible « 12/12/2026 » (UTC, suffisant pour un affichage).
 pub fn format_date(secs: i64) -> String {
     if secs <= 0 {
@@ -191,6 +208,12 @@ mod tests {
         assert_eq!(ymd_from_unix(1_797_086_180), (2026, 12, 12));
         // 2024-02-29
         assert_eq!(ymd_from_unix(1_709_164_800), (2024, 2, 29));
+        for t in [0, 1_709_164_800, 1_797_033_600, -86_400 * 400] {
+            let (y, m, d) = ymd_from_unix(t);
+            assert_eq!(unix_from_ymd(y, m, d), t - t.rem_euclid(86_400));
+        }
+        assert_eq!(weekday(0), 3); // 1er janvier 1970 : un jeudi
+        assert_eq!(weekday(unix_from_ymd(2026, 12, 14)), 0); // un lundi
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("Archive : {0}")]
     Archive(String),
+    #[error("Emploi du temps : {0}")]
+    Timetable(String),
     #[error("Annulé")]
     Cancelled,
 }

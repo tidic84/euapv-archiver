@@ -10,6 +10,7 @@ use archiver_core::archive::{load_manifest, mark_viewed, CourseManifest, FileEnt
 use archiver_core::config::normalize_url;
 use archiver_core::moodle::{auth, Client, Course};
 use archiver_core::sync::{sync_courses, Progress, SyncReport};
+use archiver_core::timetable::{self, Event, Feed};
 use archiver_core::transfer::{self, Scope};
 use archiver_core::updates::{check_courses, sync_news, CheckReport, CourseState};
 use archiver_core::util::{fold, format_date, format_size, now_unix};
@@ -26,6 +27,7 @@ use crate::ui::{self, Pal};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Archive,
+    Timetable,
     Sync,
     Settings,
 }
@@ -84,6 +86,16 @@ pub struct ArchiverApp {
     check: Option<CheckReport>,
     check_error: Option<String>,
 
+    // Emploi du temps
+    tt_feeds: Vec<Feed>,
+    tt_events: Vec<Event>,
+    /// Lundi affiché (heure de Paris).
+    tt_week: i64,
+    tt_loading: bool,
+    /// Dernière mise à jour des calendriers (la plus ancienne), 0 si jamais.
+    tt_refreshed: i64,
+    tt_link_input: Entity<InputState>,
+
     // Réglages
     import_year_input: Entity<InputState>,
     busy: bool,
@@ -107,6 +119,11 @@ impl ArchiverApp {
         let paste_input = cx.new(|cx| InputState::new(window, cx).placeholder("moodlemobile://token=…"));
         let year_input = cx.new(|cx| InputState::new(window, cx).default_value(current.clone()));
         let import_year_input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+        let tt_link_input = cx.new(|cx| InputState::new(window, cx).placeholder("Lien iCal (.ics ou webcal://)"));
+        // Les calendriers gardés s'affichent tout de suite, même hors ligne.
+        let tt_feeds = timetable::load_cached(&config.timetable_links);
+        let tt_events = timetable::merged_events(&tt_feeds);
+        let tt_refreshed = tt_feeds.iter().map(|f| f.fetched_at).min().unwrap_or(0);
 
         // La liste des cours se filtre pendant la frappe.
         let subscriptions = vec![cx.subscribe(&search, |_this, _input, _event: &InputEvent, cx| cx.notify())];
@@ -142,6 +159,12 @@ impl ArchiverApp {
             checking: false,
             check: None,
             check_error: None,
+            tt_feeds,
+            tt_events,
+            tt_week: timetable::week_of(now_unix()),
+            tt_loading: false,
+            tt_refreshed,
+            tt_link_input,
             import_year_input,
             busy: false,
             _subscriptions: subscriptions,
@@ -158,14 +181,18 @@ impl ArchiverApp {
         app
     }
 
-    /// Vérifie les nouveautés au lancement puis toutes les heures (au plus), tant que la
-    /// fenêtre est ouverte. Rafraîchit aussi chaque minute le « vérifié il y a … ».
+    /// Vérifie les nouveautés et met à jour l'emploi du temps au lancement puis toutes les heures
+    /// (au plus), tant que la fenêtre est ouverte. Rafraîchit aussi chaque minute les « il y a … ».
     fn watch_for_news(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             let alive = this
                 .update(cx, |this, cx| {
-                    if this.config.check_due(now_unix()) && !this.checking && !this.syncing && !this.login_busy {
+                    let now = now_unix();
+                    if this.config.check_due(now) && !this.checking && !this.syncing && !this.login_busy {
                         this.check_news(false, cx);
+                    }
+                    if now - this.tt_refreshed >= timetable::REFRESH_INTERVAL_SECS {
+                        this.refresh_timetable(cx);
                     }
                     cx.notify();
                 })
@@ -542,6 +569,97 @@ impl ArchiverApp {
         .detach();
     }
 
+    // ------------------------------------------------------------------ emploi du temps
+
+    /// Retélécharge les calendriers (en arrière-plan) ; ceux en échec gardent leur version.
+    fn refresh_timetable(&mut self, cx: &mut Context<Self>) {
+        if self.tt_loading || self.config.timetable_links.is_empty() {
+            return;
+        }
+        let links = self.config.timetable_links.clone();
+        self.tt_loading = true;
+        self.run_bg(
+            cx,
+            move || timetable::refresh(&links),
+            |this, feeds, _cx| {
+                this.tt_loading = false;
+                this.tt_refreshed = now_unix();
+                // Un lien retiré pendant le téléchargement ne revient pas.
+                this.tt_feeds = feeds
+                    .into_iter()
+                    .filter(|f| this.config.timetable_links.contains(&f.link))
+                    .collect();
+                this.tt_events = timetable::merged_events(&this.tt_feeds);
+            },
+        );
+    }
+
+    /// Ajoute le lien collé, après avoir vérifié qu'il renvoie bien un calendrier.
+    fn add_timetable_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let link = Self::input_text(&self.tt_link_input, cx);
+        if link.is_empty() {
+            self.notify_err("Colle d'abord le lien iCal de ton emploi du temps.");
+            return;
+        }
+        if self.config.timetable_links.contains(&link) {
+            self.notify_err("Ce calendrier est déjà ajouté.");
+            return;
+        }
+        self.tt_link_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.tt_loading = true;
+        self.run_bg(
+            cx,
+            move || {
+                let cal = timetable::parse_ics(&timetable::fetch_ics(&link)?)?;
+                Ok::<_, archiver_core::Error>((link, cal))
+            },
+            |this, result, cx| {
+                this.tt_loading = false;
+                match result {
+                    Ok((link, cal)) => {
+                        this.config.timetable_links.push(link);
+                        if let Err(e) = this.config.save() {
+                            this.notify_err(format!("Réglage non enregistré : {e}"));
+                        } else {
+                            let name = if cal.name.is_empty() {
+                                "Emploi du temps".to_string()
+                            } else {
+                                cal.name.clone()
+                            };
+                            this.notify_ok(format!("{name} ajouté ({} créneaux).", cal.events.len()));
+                        }
+                        this.tt_week = timetable::week_of(now_unix());
+                        this.refresh_timetable(cx);
+                    }
+                    Err(e) => this.notify_err(format!("Lien refusé : {e}")),
+                }
+            },
+        );
+    }
+
+    fn remove_timetable_link(&mut self, link: &str) {
+        self.config.timetable_links.retain(|l| l != link);
+        if let Err(e) = self.config.save() {
+            self.notify_err(format!("Réglage non enregistré : {e}"));
+        }
+        timetable::forget(link);
+        self.tt_feeds.retain(|f| f.link != link);
+        self.tt_events = timetable::merged_events(&self.tt_feeds);
+    }
+
+    /// Masque ou réaffiche une matière (option non suivie, cours déjà validé…).
+    fn toggle_subject(&mut self, key: &str) {
+        let hidden = &mut self.config.timetable_hidden;
+        if hidden.iter().any(|k| k == key) {
+            hidden.retain(|k| k != key);
+        } else {
+            hidden.push(key.to_string());
+        }
+        if let Err(e) = self.config.save() {
+            self.notify_err(format!("Réglage non enregistré : {e}"));
+        }
+    }
+
     // ------------------------------------------------------------------ import / export
 
     fn export(&mut self, scope: Scope, suggested: String, cx: &mut Context<Self>) {
@@ -713,6 +831,12 @@ impl ArchiverApp {
                     ),
             )
             .child(nav("nav-archive", "Archive", Page::Archive, self.page == Page::Archive))
+            .child(nav(
+                "nav-timetable",
+                "Emploi du temps",
+                Page::Timetable,
+                self.page == Page::Timetable,
+            ))
             .child(nav("nav-sync", "Synchroniser", Page::Sync, self.page == Page::Sync))
             .child(nav(
                 "nav-settings",
@@ -797,6 +921,7 @@ impl ArchiverApp {
                 (None, None) => "Archive".into(),
             },
             Page::Sync => "Synchroniser depuis Moodle".into(),
+            Page::Timetable => "Emploi du temps".into(),
             Page::Settings => "Réglages".into(),
         };
         let busy = self.busy || self.syncing;
@@ -1391,7 +1516,7 @@ impl ArchiverApp {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(ui::card_header(
+                        .child(div().flex_1().min_w(px(0.)).child(ui::card_header(
                             p,
                             "Tes cours sur Moodle",
                             "Coche les cours à archiver. Tout est rangé dans l'année choisie, sans jamais rien écraser.",
@@ -1554,11 +1679,11 @@ impl ArchiverApp {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(ui::card_header(p, "Nouveautés sur Moodle", description)),
-                        )
+                        .child(div().flex_1().min_w(px(0.)).child(ui::card_header(
+                            p,
+                            "Nouveautés sur Moodle",
+                            description,
+                        )))
                         .child(
                             Button::new("check-news")
                                 .label("Vérifier maintenant")
@@ -1585,6 +1710,285 @@ impl ArchiverApp {
             .children(self.render_news(p, cx))
             .child(self.render_login(p, cx))
             .children(self.render_remote(p, cx))
+            .into_any_element()
+    }
+
+    fn render_timetable(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        if self.config.timetable_links.is_empty() {
+            return v_flex()
+                .gap_5()
+                .max_w(px(760.))
+                .child(self.render_tt_links(p, cx))
+                .into_any_element();
+        }
+        const DAY: i64 = 86_400;
+        let now = now_unix();
+        let this_week = timetable::week_of(now);
+        let today = {
+            let wall = timetable::to_paris(now);
+            wall - wall.rem_euclid(DAY)
+        };
+        let days = timetable::week_days(&self.tt_events, &self.config.timetable_hidden, self.tt_week);
+        let empty_week = days.iter().all(|(_, list)| list.is_empty());
+        // Le week-end n'apparaît que s'il s'y passe quelque chose.
+        let columns = days
+            .into_iter()
+            .enumerate()
+            .filter(|(i, (_, list))| *i < 5 || !list.is_empty())
+            .map(|(_, (day, list))| {
+                let is_today = day == today;
+                let none = list.is_empty();
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_1()
+                            .text_sm()
+                            .font_weight(if is_today {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_today { p.fg } else { p.muted_fg })
+                            .child(if is_today {
+                                format!("{} · aujourd'hui", timetable::format_day(day))
+                            } else {
+                                timetable::format_day(day)
+                            }),
+                    )
+                    .children(list.iter().map(|e| event_card(p, e, now)))
+                    .when(none, |d| {
+                        d.child(div().px_1().text_xs().text_color(p.muted_fg).child("—"))
+                    })
+            });
+
+        let feeds_error = self.tt_feeds.iter().any(|f| f.error.is_some());
+        let status = if self.tt_loading {
+            "Mise à jour…".to_string()
+        } else if feeds_error {
+            "Mise à jour impossible (voir Calendriers)".to_string()
+        } else {
+            format!("Mis à jour {}", ago(self.tt_refreshed))
+        };
+        let week = self.tt_week;
+        v_flex()
+            .gap_5()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("tt-prev")
+                            .label("←")
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.tt_week -= 7 * DAY;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("tt-today")
+                            .label("Cette semaine")
+                            .outline()
+                            .small()
+                            .disabled(week == this_week)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.tt_week = this_week;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("tt-next")
+                            .label("→")
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.tt_week += 7 * DAY;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .pl_2()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.fg)
+                            .child(format!(
+                                "Semaine du {} au {}",
+                                timetable::format_day(week),
+                                timetable::format_day(week + 6 * DAY)
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::muted(p, status).text_xs())
+                    .child(
+                        Button::new("tt-refresh")
+                            .label("Actualiser")
+                            .ghost()
+                            .small()
+                            .loading(self.tt_loading)
+                            .disabled(self.tt_loading)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.refresh_timetable(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(if empty_week {
+                ui::empty_state(
+                    p,
+                    "Rien cette semaine",
+                    "Aucun cours affiché : vacances, ou matières masquées dans « Mes cours ».",
+                )
+                .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_3()
+                    .children(columns)
+                    .into_any_element()
+            })
+            .child(
+                v_flex()
+                    .gap_5()
+                    .max_w(px(760.))
+                    .child(self.render_tt_subjects(p, now, cx))
+                    .child(self.render_tt_links(p, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// « Mes cours » : une case par matière, décochée = masquée de l'emploi du temps.
+    fn render_tt_subjects(&self, p: Pal, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let subjects = timetable::subjects(&self.tt_events, &self.config.timetable_hidden, now);
+        let any_hidden = subjects.iter().any(|s| s.hidden);
+        let rows = subjects.into_iter().enumerate().map(|(ix, s)| {
+            let key = s.key.clone();
+            let detail = match (s.kinds.is_empty(), s.upcoming) {
+                (true, 0) => "plus de créneau à venir".to_string(),
+                (true, n) => format!("{n} à venir"),
+                (false, 0) => format!("{} · plus de créneau à venir", s.kinds.join(", ")),
+                (false, n) => format!("{} · {n} à venir", s.kinds.join(", ")),
+            };
+            h_flex()
+                .id(("tt-subject", ix))
+                .w_full()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(p.radius)
+                .cursor_pointer()
+                .hover(|st| st.bg(p.accent))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_subject(&key);
+                    cx.notify();
+                }))
+                .child(ui::checkbox(p, !s.hidden))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .text_color(if s.hidden { p.muted_fg } else { p.fg })
+                        .truncate()
+                        .child(s.name),
+                )
+                .child(div().flex_none().text_xs().text_color(p.muted_fg).child(detail))
+        });
+        ui::card(p)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(0.)).child(ui::card_header(
+                        p,
+                        "Mes cours",
+                        "Décoche ce que tu ne suis pas (options non choisies, cours déjà validés…) : \
+                         ces matières disparaissent de ton emploi du temps.",
+                    )))
+                    .when(any_hidden, |d| {
+                        d.child(
+                            Button::new("tt-show-all")
+                                .label("Tout réafficher")
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.config.timetable_hidden.clear();
+                                    if let Err(e) = this.config.save() {
+                                        this.notify_err(format!("Réglage non enregistré : {e}"));
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(v_flex().gap_0p5().children(rows))
+            .into_any_element()
+    }
+
+    /// « Calendriers » : les liens iCal suivis, et le champ pour en coller un.
+    fn render_tt_links(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let feeds = self.tt_feeds.iter().enumerate().map(|(ix, f)| {
+            let link = f.link.clone();
+            let events = f.calendar.as_ref().map_or(0, |c| c.events.len());
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(div().text_sm().text_color(p.fg).truncate().child(f.label()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted_fg)
+                                        .child(format!("{events} créneaux · mis à jour {}", ago(f.fetched_at))),
+                                ),
+                        )
+                        .child(
+                            Button::new(("tt-remove", ix))
+                                .label("Retirer")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.remove_timetable_link(&link);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when_some(f.error.clone(), |d, e| d.child(ui::banner(p, e, true)))
+        });
+        ui::card(p)
+            .child(ui::card_header(
+                p,
+                "Calendriers",
+                "Colle le lien iCal (.ics) de ton emploi du temps, copié depuis edt.univ-avignon.fr. \
+                 Tu peux en ajouter plusieurs (celui d'une autre promo si tu redoubles, par exemple), \
+                 puis décocher dans « Mes cours » ce que tu ne suis pas.",
+            ))
+            .children(feeds)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.tt_link_input)))
+                    .child(
+                        Button::new("tt-add")
+                            .label("Ajouter")
+                            .primary()
+                            .small()
+                            .loading(self.tt_loading)
+                            .disabled(self.tt_loading)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.add_timetable_link(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1717,6 +2121,52 @@ impl ArchiverApp {
     }
 }
 
+/// Un créneau dans sa colonne : horaire, matière, type et salle, groupe et enseignant.
+fn event_card(p: Pal, e: &Event, now: i64) -> gpui::Div {
+    let past = e.end <= now;
+    let time = if e.all_day {
+        "Toute la journée".to_string()
+    } else {
+        format!(
+            "{} – {}",
+            timetable::format_hm(timetable::to_paris(e.start)),
+            timetable::format_hm(timetable::to_paris(e.end))
+        )
+    };
+    let who: Vec<&str> = [e.group.as_str(), e.teacher.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    v_flex()
+        .w_full()
+        .gap_1()
+        .p_2()
+        .rounded(p.radius)
+        .border_1()
+        .border_color(p.border)
+        .bg(p.bg)
+        .child(div().text_xs().text_color(p.muted_fg).child(time))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if past { p.muted_fg } else { p.fg })
+                .child(e.subject.clone()),
+        )
+        .when(!e.kind.is_empty() || !e.room.is_empty(), |d| {
+            d.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .when(!e.kind.is_empty(), |d| d.child(ui::badge(p, e.kind.clone())))
+                    .when(!e.room.is_empty(), |d| d.child(ui::badge(p, e.room.clone()))),
+            )
+        })
+        .when(!who.is_empty(), |d| {
+            d.child(div().text_xs().text_color(p.muted_fg).child(who.join(" · ")))
+        })
+}
+
 /// « 1 nouveau », « 3 nouveaux ».
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n > 1 { many } else { one })
@@ -1770,6 +2220,7 @@ impl Render for ArchiverApp {
         let content = match self.page {
             Page::Archive => self.render_archive(p, cx),
             Page::Sync => self.render_sync(p, cx),
+            Page::Timetable => self.render_timetable(p, cx),
             Page::Settings => self.render_settings(p, cx),
         };
 
