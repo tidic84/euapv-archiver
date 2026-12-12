@@ -974,17 +974,23 @@ impl ArchiverApp {
             .p_3()
             .gap_1()
             .child(
-                h_flex().px_3().pt_2().pb_4().gap_2p5().child(ui::logo(30.)).child(
-                    v_flex()
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.sidebar_fg)
-                                .child("Agora"),
-                        )
-                        .child(div().text_xs().text_color(p.muted_fg).child("Tes cours à l'UAPV")),
-                ),
+                h_flex()
+                    .px_3()
+                    .pt_2()
+                    .pb_4()
+                    .gap_2p5()
+                    .child(ui::logo(30., cx.theme_mode_is_dark()))
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.sidebar_fg)
+                                    .child("Agora"),
+                            )
+                            .child(div().text_xs().text_color(p.muted_fg).child("Tes cours à l'UAPV")),
+                    ),
             )
             .child(nav("nav-archive", "Archive", Page::Archive, self.page == Page::Archive))
             .child(nav(

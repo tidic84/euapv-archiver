@@ -15,16 +15,18 @@ pub fn apply_text_size(cx: &mut App) {
     cx.global_mut::<Theme>().font_size = px(BASE_TEXT);
 }
 
-/// Le logo d'Agora (portique grec sur fond indigo), à la taille voulue.
-pub fn logo(size: f32) -> Img {
-    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
-    let image = LOGO
-        .get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../assets/agora-64.png").to_vec(),
-            ))
-        })
+/// Le logo d'Agora, en noir et blanc : il prend la couleur principale du thème, comme les
+/// boutons (blanc sur fond sombre, noir sur fond clair).
+pub fn logo(size: f32, dark: bool) -> Img {
+    static DARK: OnceLock<Arc<Image>> = OnceLock::new();
+    static LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
+    let (cell, bytes): (&OnceLock<Arc<Image>>, &'static [u8]) = if dark {
+        (&DARK, include_bytes!("../assets/agora-64-dark.png"))
+    } else {
+        (&LIGHT, include_bytes!("../assets/agora-64-light.png"))
+    };
+    let image = cell
+        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())))
         .clone();
     img(image).size(px(size)).flex_none()
 }
