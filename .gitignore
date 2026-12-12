@@ -1,0 +1,14 @@
+# Jeton Moodle, secret MCP et config locale
+config.json
+*.tmp
+.env
+# Cours téléchargés et caches
+cours/
+*.part
+.moodle-fetch-state.json
+.moodle-fetch-text/
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
