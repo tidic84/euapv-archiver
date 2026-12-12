@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/archiver-core", "crates/archiver-app"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,3 +11,8 @@ license = "MIT"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# gpui 0.2.2 tire xattr 0.2.3, qui ne compile plus avec libc récent.
+# Copie corrigée : voir vendor/xattr-0.2.3/NOTE-EUAPV.md
+[patch.crates-io]
+xattr = { path = "vendor/xattr-0.2.3" }

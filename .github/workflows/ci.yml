@@ -31,8 +31,7 @@ jobs:
             libfreetype6-dev libzstd-dev libasound2-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Récupérer la source de xattr 0.2.3 (temporaire)
-        run: |
-          cargo generate-lockfile && cargo fetch
-          cd ~/.cargo/registry/src/*/xattr-0.2.3 && ls -la && echo "=====XATTR=====" && tar czf - . | base64 -w0 && echo && echo "=====FIN====="
       - run: cargo check -p archiver-app
+      - name: Afficher Cargo.lock
+        if: always()
+        run: if [ -f Cargo.lock ]; then echo "=====CARGO.LOCK====="; cat Cargo.lock; echo "=====FIN====="; fi
