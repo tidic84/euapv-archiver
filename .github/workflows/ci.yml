@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p archiver-core
+      - run: cargo test --locked -p archiver-core
 
   app:
     name: Appli GPUI (compilation)
@@ -31,7 +31,4 @@ jobs:
             libfreetype6-dev libzstd-dev libasound2-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p archiver-app
-      - name: Afficher Cargo.lock
-        if: always()
-        run: if [ -f Cargo.lock ]; then echo "=====CARGO.LOCK====="; cat Cargo.lock; echo "=====FIN====="; fi
+      - run: cargo check --locked -p archiver-app
