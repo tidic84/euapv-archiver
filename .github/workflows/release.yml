@@ -31,15 +31,19 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-22.04
             target: linux-x86_64
+            triple: x86_64-unknown-linux-gnu
           - name: Windows x86_64
             os: windows-latest
             target: windows-x86_64
+            triple: x86_64-pc-windows-msvc
           - name: macOS (Apple Silicon)
-            os: macos-14
+            os: macos-latest
             target: macos-arm64
+            triple: aarch64-apple-darwin
           - name: macOS (Intel)
-            os: macos-13
+            os: macos-latest
             target: macos-x86_64
+            triple: x86_64-apple-darwin
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
@@ -54,17 +58,19 @@ jobs:
             libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev \
             libfreetype6-dev libzstd-dev libasound2-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
       - name: Compiler
-        run: cargo build --release --locked -p archiver-app -p archiver-core
+        run: cargo build --release --locked --target ${{ matrix.triple }} -p archiver-app -p archiver-core
       - name: Empaqueter (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
           NAME="euapv-archiver-${TAG:-dev}-${{ matrix.target }}"
           mkdir "$NAME"
-          cp target/release/euapv-archiver target/release/euapv-cli README.md "$NAME/"
+          cp target/${{ matrix.triple }}/release/euapv-archiver target/${{ matrix.triple }}/release/euapv-cli README.md "$NAME/"
           tar czf "$NAME.tar.gz" "$NAME"
           echo "ASSET=$NAME.tar.gz" >> "$GITHUB_ENV"
       - name: Empaqueter (Windows)
@@ -74,7 +80,7 @@ jobs:
           $tag = if ($env:TAG) { $env:TAG } else { "dev" }
           $name = "euapv-archiver-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/release/euapv-archiver.exe, target/release/euapv-cli.exe, README.md $name
+          Copy-Item target/${{ matrix.triple }}/release/euapv-archiver.exe, target/${{ matrix.triple }}/release/euapv-cli.exe, README.md $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           "ASSET=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Attacher à la release
