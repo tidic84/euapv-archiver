@@ -148,3 +148,19 @@ WantedBy=default.target
 ```bash
 systemctl --user enable --now moodle-mcp
 ```
+
+## Mettre à jour
+
+```bash
+git pull
+pip install -r requirements.txt
+```
+
+Puis relance le serveur. Le texte déjà extrait des supports est recalculé tout seul
+quand la méthode d'extraction change.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```

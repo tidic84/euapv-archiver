@@ -19,7 +19,7 @@ Accès protégé par un secret dans l'URL : https://<ton-pc>.ts.net/<secret>/mcp
 secrète est donc la clé. Garde-la pour toi.)
 
 Lancement :  python3 moodle_mcp.py --dest ~/cours --port 8765
-Dépendances : pip install "mcp>=2" uvicorn pypdf
+Dépendances : pip install -r requirements.txt (mcp, uvicorn, pdfminer.six, pypdf)
 """
 
 import argparse
@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import re
 import secrets
 import sys
@@ -44,6 +45,9 @@ import moodle_fetch as mf  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
+
+for _name in ("pdfminer", "pypdf"):  # avertissements de polices sans intérêt
+    logging.getLogger(_name).setLevel(logging.ERROR)
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 TEXT_EXT = {".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".tex", ".c", ".h",
@@ -120,24 +124,69 @@ def _xml_text(data, tags_par, tag_text):
     return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
 
 
-def extract(p):
-    ext = p.suffix.lower()
-    if ext == ".pdf":
+# Version de l'extraction : la changer rend obsolète le texte déjà en cache.
+EXTRACT_VERSION = 2
+
+
+def _pdf_pages_pdfminer(path):
+    """pdfminer place les espaces selon l'écart réel entre les lettres.
+
+    C'est ce qu'il faut pour les PDF LaTeX/Beamer : ils n'ont pas de caractère espace,
+    et leur police T1 met un glyphe large à la place de l'espace, ce qui trompe pypdf
+    (mots collés : « avecunecouche »).
+    """
+    from pdfminer.high_level import extract_pages
+    from pdfminer.layout import LAParams, LTTextContainer
+    params = LAParams(char_margin=2.0, word_margin=0.1, line_margin=0.5)
+    for layout in extract_pages(str(path), laparams=params):
+        blocks = [el.get_text().strip() for el in layout if isinstance(el, LTTextContainer)]
+        yield "\n".join(b for b in blocks if b)
+
+
+def _pdf_pages_pypdf(path):
+    """Repli sans pdfminer : mode « layout » de pypdf, espaces multiples resserrés."""
+    from pypdf import PdfReader
+    for page in PdfReader(str(path)).pages:
         try:
-            from pypdf import PdfReader
-        except ImportError:
-            raise RuntimeError("Installe pypdf (pip install pypdf) pour lire les PDF.")
-        pages = []
-        for i, page in enumerate(PdfReader(str(p)).pages, 1):
-            try:
-                txt = page.extract_text() or ""
-            except Exception as e:  # PDF abîmé : on continue
-                txt = f"[page illisible : {e}]"
-            pages.append(f"--- page {i} ---\n{txt.strip()}")
+            txt = page.extract_text(extraction_mode="layout") or ""
+        except Exception:
+            txt = page.extract_text() or ""
+        lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in txt.splitlines()]
+        yield "\n".join(ln for ln in lines if ln)
+
+
+def extract_pdf(p):
+    readers = []
+    try:
+        import pdfminer  # noqa: F401
+        readers.append(_pdf_pages_pdfminer)
+    except ImportError:
+        pass
+    try:
+        import pypdf  # noqa: F401
+        readers.append(_pdf_pages_pypdf)
+    except ImportError:
+        pass
+    if not readers:
+        raise RuntimeError("Installe pdfminer.six (pip install -r requirements.txt) pour lire les PDF.")
+    last_error = None
+    for reader in readers:
+        try:
+            pages = [f"--- page {i} ---\n{t.strip()}" for i, t in enumerate(reader(p), 1)]
+        except Exception as e:  # PDF abîmé ou chiffré : on essaie l'autre lecteur
+            last_error = e
+            continue
         text = "\n\n".join(pages)
         if len(re.sub(r"--- page \d+ ---|\s", "", text)) < 20:
             text += "\n\n[Peu ou pas de texte : PDF probablement scanné (images).]"
         return text
+    raise RuntimeError(f"PDF illisible : {last_error}")
+
+
+def extract(p):
+    ext = p.suffix.lower()
+    if ext == ".pdf":
+        return extract_pdf(p)
     if ext == ".pptx":
         with zipfile.ZipFile(p) as z:
             names = sorted((n for n in z.namelist()
@@ -168,7 +217,7 @@ def extract(p):
 
 def cached_text(p):
     st = p.stat()
-    key = hashlib.sha1(f"{p}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()
+    key = hashlib.sha1(f"v{EXTRACT_VERSION}|{p}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()
     cache = ROOT / ".moodle-fetch-text" / f"{key}.txt"
     if cache.exists():
         return cache.read_text(encoding="utf-8")
