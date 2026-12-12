@@ -29,9 +29,7 @@ C'est la première brique d'un futur ENT personnel (cours par année, emploi du 
   **Personnaliser** permet de décocher ce que tu ne suis pas
   (options non choisies, cours déjà validés…). Tu peux ajouter plusieurs liens, par exemple
   celui d'une autre promo si tu redoubles, et n'y garder que tes cours.
-- **Mails** : ta boîte de la fac (Partage), avec ton identifiant et ton mot de passe ENT.
-  C'est le même compte CAS que Moodle : l'identifiant est repris de la connexion Moodle, et
-  la connexion Moodle propose directement d'activer les mails.
+- **Mails** : ta boîte de la fac (Partage), avec ton adresse mail de la fac et ton mot de passe ENT.
   Dossiers, messages, pièces jointes listées ; les nouveaux mails sont signalés (vérification
   toutes les 5 minutes, nombre de non lus dans la barre latérale). Le mot de passe n'est jamais
   écrit dans un fichier : au choix, il est gardé chiffré par Windows (Gestionnaire
