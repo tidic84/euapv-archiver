@@ -1,0 +1,1467 @@
+//! La fenêtre principale : barre latérale, archive par année, synchronisation, réglages.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use archiver_core::archive::{load_manifest, CourseManifest, FileEntry};
+use archiver_core::config::normalize_url;
+use archiver_core::moodle::{auth, Client, Course};
+use archiver_core::sync::{sync_courses, Progress};
+use archiver_core::transfer::{self, Scope};
+use archiver_core::util::{fold, format_date, format_size};
+use archiver_core::{AcademicYear, Archive, Config, CourseSummary};
+use gpui::{
+    div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{h_flex, v_flex, Disableable, Selectable, Sizable, Theme, ThemeMode};
+
+use crate::ui::{self, Pal};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Archive,
+    Sync,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginMode {
+    /// Identifiant + mot de passe ENT, via le CAS de la fac.
+    Cas,
+    /// URL moodlemobile://token=... copiée depuis le navigateur.
+    Paste,
+    /// Clé de sécurité Moodle.
+    Key,
+    /// Compte local Moodle (sans CAS).
+    Direct,
+}
+
+pub struct ArchiverApp {
+    config: Config,
+    archive: Option<Archive>,
+    page: Page,
+    toast: Option<(String, bool)>,
+
+    // Archive
+    years: Vec<AcademicYear>,
+    year: Option<AcademicYear>,
+    courses: Vec<CourseSummary>,
+    open_course: Option<(PathBuf, CourseManifest)>,
+    search: Entity<InputState>,
+
+    // Connexion
+    login_mode: LoginMode,
+    passport: String,
+    url_input: Entity<InputState>,
+    user_input: Entity<InputState>,
+    password_input: Entity<InputState>,
+    paste_input: Entity<InputState>,
+    login_busy: bool,
+    login_error: Option<String>,
+
+    // Synchronisation
+    remote: Vec<Course>,
+    remote_selected: HashSet<i64>,
+    remote_loading: bool,
+    remote_error: Option<String>,
+    year_input: Entity<InputState>,
+    progress: Arc<Mutex<Progress>>,
+    cancel: Arc<AtomicBool>,
+    syncing: bool,
+
+    // Réglages
+    import_year_input: Entity<InputState>,
+    busy: bool,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ArchiverApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = Config::load();
+        let current = AcademicYear::current().label();
+
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher un cours…"));
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://adresse-du-moodle.univ-avignon.fr")
+                .default_value(config.moodle_url.clone())
+        });
+        let user_input = cx.new(|cx| InputState::new(window, cx).placeholder("Identifiant ENT"));
+        let password_input = cx.new(|cx| InputState::new(window, cx).placeholder("Mot de passe").masked(true));
+        let paste_input = cx.new(|cx| InputState::new(window, cx).placeholder("moodlemobile://token=…"));
+        let year_input = cx.new(|cx| InputState::new(window, cx).default_value(current.clone()));
+        let import_year_input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+
+        // La liste des cours se filtre pendant la frappe.
+        let subscriptions = vec![cx.subscribe(&search, |_this, _input, _event: &InputEvent, cx| cx.notify())];
+
+        let mut app = Self {
+            config,
+            archive: None,
+            page: Page::Archive,
+            toast: None,
+            years: Vec::new(),
+            year: None,
+            courses: Vec::new(),
+            open_course: None,
+            search,
+            login_mode: LoginMode::Cas,
+            passport: auth::new_passport(),
+            url_input,
+            user_input,
+            password_input,
+            paste_input,
+            login_busy: false,
+            login_error: None,
+            remote: Vec::new(),
+            remote_selected: HashSet::new(),
+            remote_loading: false,
+            remote_error: None,
+            year_input,
+            progress: Arc::new(Mutex::new(Progress::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            syncing: false,
+            import_year_input,
+            busy: false,
+            _subscriptions: subscriptions,
+        };
+        app.reload_archive();
+        if app.years.is_empty() {
+            app.page = Page::Sync;
+        }
+        if app.config.is_logged_in() {
+            app.load_remote_courses(cx);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------ outils
+
+    /// Lance un travail bloquant (réseau, disque) en arrière-plan, puis revient sur l'interface.
+    fn run_bg<T, W, D>(&mut self, cx: &mut Context<Self>, work: W, done: D)
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static,
+        D: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    {
+        let task = cx.background_executor().spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                done(this, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn notify_ok(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), false));
+    }
+
+    fn notify_err(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), true));
+    }
+
+    fn input_text(input: &Entity<InputState>, cx: &Context<Self>) -> String {
+        input.read(cx).value().to_string().trim().to_string()
+    }
+
+    fn reload_archive(&mut self) {
+        match Archive::open(self.config.archive_dir()) {
+            Ok(a) => {
+                self.years = a.years().unwrap_or_default();
+                if self.year.map_or(true, |y| !self.years.contains(&y)) {
+                    self.year = self.years.first().copied();
+                }
+                self.courses = self.year.map(|y| a.courses(y).unwrap_or_default()).unwrap_or_default();
+                if let Some((dir, _)) = &self.open_course {
+                    self.open_course = load_manifest(dir).ok().map(|m| (dir.clone(), m));
+                }
+                self.archive = Some(a);
+            }
+            Err(e) => {
+                self.archive = None;
+                self.years.clear();
+                self.courses.clear();
+                self.notify_err(format!("Impossible d'ouvrir le dossier de l'archive : {e}"));
+            }
+        }
+    }
+
+    fn select_year(&mut self, year: AcademicYear) {
+        self.year = Some(year);
+        self.open_course = None;
+        self.page = Page::Archive;
+        self.reload_archive();
+    }
+
+    fn client(&self) -> Option<Client> {
+        if self.config.is_logged_in() {
+            Some(Client::new(
+                &self.config.moodle_url,
+                self.config.token.as_deref().unwrap_or(""),
+            ))
+        } else {
+            None
+        }
+    }
+
+    // ------------------------------------------------------------------ connexion
+
+    fn login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = normalize_url(&Self::input_text(&self.url_input, cx));
+        if url.is_empty() {
+            self.login_error = Some("Indique l'adresse de ton Moodle.".into());
+            return;
+        }
+        let mode = self.login_mode;
+        let user = Self::input_text(&self.user_input, cx);
+        let password = self.password_input.read(cx).value().to_string();
+        let pasted = Self::input_text(&self.paste_input, cx);
+        if matches!(mode, LoginMode::Cas | LoginMode::Direct) && (user.is_empty() || password.is_empty()) {
+            self.login_error = Some("Indique ton identifiant et ton mot de passe.".into());
+            return;
+        }
+        if matches!(mode, LoginMode::Paste | LoginMode::Key) && pasted.is_empty() {
+            self.login_error = Some("Colle d'abord l'URL ou la clé.".into());
+            return;
+        }
+        // Le mot de passe ne reste pas dans le champ.
+        self.password_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.login_busy = true;
+        self.login_error = None;
+
+        self.run_bg(
+            cx,
+            move || -> archiver_core::Result<(String, String, String)> {
+                let token = match mode {
+                    LoginMode::Cas => auth::cas_login(&url, &user, &password)?,
+                    LoginMode::Direct => auth::password_login(&url, &user, &password)?,
+                    LoginMode::Paste => auth::decode_mobile_url(&pasted)?,
+                    LoginMode::Key => pasted,
+                };
+                let info = Client::new(&url, &token).site_info()?;
+                Ok((url, token, info.fullname))
+            },
+            |this, result, cx| {
+                this.login_busy = false;
+                match result {
+                    Ok((url, token, name)) => {
+                        this.config.moodle_url = url;
+                        this.config.token = Some(token);
+                        this.config.account_name = Some(name.clone());
+                        if let Err(e) = this.config.save() {
+                            this.notify_err(format!("Connecté, mais le jeton n'a pas pu être enregistré : {e}"));
+                        } else {
+                            this.notify_ok(format!("Connecté en tant que {name}."));
+                        }
+                        this.load_remote_courses(cx);
+                    }
+                    Err(e) => this.login_error = Some(e.to_string()),
+                }
+            },
+        );
+    }
+
+    fn logout(&mut self) {
+        self.config.token = None;
+        self.config.account_name = None;
+        let _ = self.config.save();
+        self.remote.clear();
+        self.remote_selected.clear();
+        self.passport = auth::new_passport();
+        self.notify_ok("Déconnecté. Le jeton a été effacé de cet ordinateur.");
+    }
+
+    fn load_remote_courses(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        self.remote_loading = true;
+        self.remote_error = None;
+        self.run_bg(
+            cx,
+            move || client.courses(),
+            |this, result, _cx| {
+                this.remote_loading = false;
+                match result {
+                    Ok(courses) => {
+                        this.remote_selected = courses.iter().map(|c| c.id).collect();
+                        this.remote = courses;
+                    }
+                    Err(e) => {
+                        this.remote_error = Some(if e.is_invalid_token() {
+                            "Ta session Moodle a expiré : reconnecte-toi.".to_string()
+                        } else {
+                            e.to_string()
+                        });
+                    }
+                }
+            },
+        );
+    }
+
+    // ------------------------------------------------------------------ synchronisation
+
+    fn start_sync(&mut self, cx: &mut Context<Self>) {
+        let year: AcademicYear = match Self::input_text(&self.year_input, cx).parse() {
+            Ok(y) => y,
+            Err(e) => {
+                self.notify_err(e);
+                return;
+            }
+        };
+        let Some(client) = self.client() else { return };
+        let Some(archive) = self.archive.clone() else {
+            self.notify_err("Le dossier de l'archive n'est pas accessible (voir Réglages).");
+            return;
+        };
+        let courses: Vec<Course> = self
+            .remote
+            .iter()
+            .filter(|c| self.remote_selected.contains(&c.id))
+            .cloned()
+            .collect();
+        if courses.is_empty() {
+            self.notify_err("Coche au moins un cours.");
+            return;
+        }
+
+        self.syncing = true;
+        self.toast = None;
+        self.cancel.store(false, Ordering::Relaxed);
+        if let Ok(mut p) = self.progress.lock() {
+            *p = Progress::default();
+            p.running = true;
+            p.course_total = courses.len();
+        }
+        let progress = self.progress.clone();
+        let progress_bg = self.progress.clone();
+        let cancel = self.cancel.clone();
+
+        let task = cx.background_executor().spawn(async move {
+            let result = sync_courses(&client, &archive, year, &courses, &progress_bg, &cancel);
+            if let Ok(mut p) = progress_bg.lock() {
+                p.running = false;
+                p.finished = true;
+            }
+            result
+        });
+
+        cx.spawn(async move |this, cx| {
+            // Rafraîchit l'avancement à l'écran pendant que le travail avance.
+            loop {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                let finished = progress.lock().map(|p| p.finished).unwrap_or(true);
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+                if finished {
+                    break;
+                }
+            }
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.syncing = false;
+                match result {
+                    Ok(report) => this.notify_ok(format!("Archivage terminé : {}.", report.summary())),
+                    Err(archiver_core::Error::Cancelled) => {
+                        this.notify_ok("Archivage arrêté. Ce qui était déjà récupéré est gardé.")
+                    }
+                    Err(e) if e.is_invalid_token() => {
+                        this.notify_err("Ta session Moodle a expiré : reconnecte-toi, puis relance l'archivage.")
+                    }
+                    Err(e) => this.notify_err(format!("L'archivage s'est arrêté : {e}")),
+                }
+                this.year = Some(year);
+                this.reload_archive();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------ import / export
+
+    fn export(&mut self, scope: Scope, suggested: String, cx: &mut Context<Self>) {
+        let Some(archive) = self.archive.clone() else { return };
+        let Some(dest) = rfd::FileDialog::new()
+            .set_title("Exporter l'archive")
+            .add_filter("Archive e-uapv", &[transfer::EXTENSION])
+            .set_file_name(format!("{suggested}.{}", transfer::EXTENSION))
+            .save_file()
+        else {
+            return;
+        };
+        let dest = with_extension(dest);
+        self.busy = true;
+        self.run_bg(
+            cx,
+            move || transfer::export(&archive, &dest, &scope).map(|r| (r, dest)),
+            |this, result, _cx| {
+                this.busy = false;
+                match result {
+                    Ok((r, dest)) => this.notify_ok(format!(
+                        "Exporté : {} cours, {} fichiers ({}) dans {}.",
+                        r.courses,
+                        r.files,
+                        format_size(r.bytes),
+                        dest.display()
+                    )),
+                    Err(e) => this.notify_err(format!("Export impossible : {e}")),
+                }
+            },
+        );
+    }
+
+    fn import_file(&mut self, cx: &mut Context<Self>) {
+        let Some(archive) = self.archive.clone() else { return };
+        let Some(src) = rfd::FileDialog::new()
+            .set_title("Importer une archive (ajout, rien n'est remplacé)")
+            .add_filter("Archive e-uapv", &[transfer::EXTENSION])
+            .pick_file()
+        else {
+            return;
+        };
+        self.busy = true;
+        self.run_bg(cx, move || transfer::import_file(&archive, &src), Self::after_import);
+    }
+
+    fn import_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(archive) = self.archive.clone() else { return };
+        let year: AcademicYear = match Self::input_text(&self.import_year_input, cx).parse() {
+            Ok(y) => y,
+            Err(e) => {
+                self.notify_err(e);
+                return;
+            }
+        };
+        let Some(src) = rfd::FileDialog::new()
+            .set_title("Choisir un dossier de cours ou d'archive à ajouter")
+            .pick_folder()
+        else {
+            return;
+        };
+        self.busy = true;
+        self.run_bg(
+            cx,
+            move || transfer::import_plain_folder(&archive, year, &src),
+            Self::after_import,
+        );
+    }
+
+    fn after_import(&mut self, result: archiver_core::Result<transfer::ImportReport>, _cx: &mut Context<Self>) {
+        self.busy = false;
+        match result {
+            Ok(r) => self.notify_ok(format!("Import terminé : {}.", r.summary())),
+            Err(e) => self.notify_err(format!("Import impossible : {e}")),
+        }
+        self.reload_archive();
+    }
+
+    fn choose_archive_dir(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().set_title("Dossier de l'archive").pick_folder() else {
+            return;
+        };
+        self.config.archive_dir = Some(dir);
+        if let Err(e) = self.config.save() {
+            self.notify_err(format!("Réglage non enregistré : {e}"));
+        }
+        self.open_course = None;
+        self.year = None;
+        self.reload_archive();
+        self.notify_ok(format!("Archive : {}", self.config.archive_dir().display()));
+    }
+
+    // ------------------------------------------------------------------ rendu
+
+    fn render_sidebar(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let nav = |id: &'static str, text: &'static str, page: Page, active: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_2()
+                .rounded(p.radius)
+                .text_sm()
+                .cursor_pointer()
+                .text_color(p.sidebar_fg)
+                .when(active, |d| d.bg(p.sidebar_accent).font_weight(FontWeight::MEDIUM))
+                .hover(|s| s.bg(p.sidebar_accent))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.page = page;
+                    if page == Page::Archive {
+                        this.open_course = None;
+                    }
+                    cx.notify();
+                }))
+                .child(text)
+        };
+
+        let years = self.years.iter().enumerate().map(|(ix, y)| {
+            let y = *y;
+            let active = self.page == Page::Archive && self.year == Some(y);
+            div()
+                .id(("side-year", ix))
+                .px_3()
+                .py_1p5()
+                .rounded(p.radius)
+                .text_sm()
+                .cursor_pointer()
+                .text_color(if active { p.sidebar_fg } else { p.muted_fg })
+                .when(active, |d| d.bg(p.sidebar_accent))
+                .hover(|s| s.bg(p.sidebar_accent))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_year(y);
+                    cx.notify();
+                }))
+                .child(y.label())
+        });
+
+        let account = match &self.config.account_name {
+            Some(name) if self.config.is_logged_in() => format!("Connecté : {name}"),
+            _ => "Non connecté".to_string(),
+        };
+
+        v_flex()
+            .w(px(236.))
+            .h_full()
+            .flex_none()
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.sidebar_border)
+            .p_3()
+            .gap_1()
+            .child(
+                v_flex()
+                    .px_3()
+                    .pt_2()
+                    .pb_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.sidebar_fg)
+                            .child("Archiveur"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_fg)
+                            .child("Tes cours e-uapv, année après année"),
+                    ),
+            )
+            .child(nav("nav-archive", "Archive", Page::Archive, self.page == Page::Archive))
+            .child(nav("nav-sync", "Synchroniser", Page::Sync, self.page == Page::Sync))
+            .child(nav(
+                "nav-settings",
+                "Réglages",
+                Page::Settings,
+                self.page == Page::Settings,
+            ))
+            .child(
+                div()
+                    .px_3()
+                    .pt_5()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.muted_fg)
+                    .child("Années"),
+            )
+            .when(self.years.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .text_xs()
+                        .text_color(p.muted_fg)
+                        .child("Aucune pour l'instant"),
+                )
+            })
+            .children(years)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(p.sidebar_border)
+                    .text_xs()
+                    .text_color(p.muted_fg)
+                    .child(account),
+            )
+            .into_any_element()
+    }
+
+    fn render_header(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let title = match self.page {
+            Page::Archive => match (&self.open_course, self.year) {
+                (Some((_, m)), _) => m.fullname.clone(),
+                (None, Some(y)) => format!("Archive {y}"),
+                (None, None) => "Archive".into(),
+            },
+            Page::Sync => "Synchroniser depuis Moodle".into(),
+            Page::Settings => "Réglages".into(),
+        };
+        let busy = self.busy || self.syncing;
+        h_flex()
+            .w_full()
+            .h(px(56.))
+            .flex_none()
+            .px_6()
+            .gap_2()
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.fg)
+                    .child(title),
+            )
+            .child(
+                Button::new("hdr-import")
+                    .label("Importer")
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .tooltip("Ajoute le contenu d'un fichier .euapv. Rien n'est remplacé.")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.import_file(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("hdr-export")
+                    .label("Exporter tout")
+                    .primary()
+                    .small()
+                    .disabled(busy || self.years.is_empty())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let name = format!(
+                            "archive-e-uapv-{}",
+                            archiver_core::util::format_date(archiver_core::util::now_unix()).replace('/', "-")
+                        );
+                        this.export(Scope::All, name, cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_toast(&self, p: Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (text, error) = self.toast.clone()?;
+        Some(
+            h_flex()
+                .px_6()
+                .pt_4()
+                .gap_2()
+                .child(ui::banner(p, text, error))
+                .child(
+                    Button::new("toast-close")
+                        .label("Fermer")
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.toast = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_archive(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        if let Some((dir, manifest)) = &self.open_course {
+            return self.render_course(p, dir.clone(), manifest, cx);
+        }
+        if self.years.is_empty() {
+            return v_flex()
+                .gap_4()
+                .child(ui::empty_state(
+                    p,
+                    "Ton archive est vide",
+                    "Synchronise tes cours depuis Moodle, ou importe une archive existante.",
+                ))
+                .child(
+                    h_flex()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            Button::new("empty-sync")
+                                .label("Synchroniser mes cours")
+                                .primary()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.page = Page::Sync;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("empty-import")
+                                .label("Importer une archive")
+                                .outline()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.import_file(cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let query = fold(self.search.read(cx).value().as_ref());
+        let courses: Vec<&CourseSummary> = self
+            .courses
+            .iter()
+            .filter(|c| query.is_empty() || fold(&c.fullname).contains(&query) || fold(&c.shortname).contains(&query))
+            .collect();
+        let total_files: usize = self.courses.iter().map(|c| c.file_count).sum();
+        let total_size: u64 = self.courses.iter().map(|c| c.total_size).sum();
+
+        let year_tabs = self.years.iter().enumerate().map(|(ix, y)| {
+            let y = *y;
+            let active = self.year == Some(y);
+            div()
+                .id(("tab-year", ix))
+                .px_3()
+                .py_1()
+                .rounded(p.radius)
+                .text_sm()
+                .cursor_pointer()
+                .text_color(if active { p.fg } else { p.muted_fg })
+                .when(active, |d| d.bg(p.bg).shadow_sm().font_weight(FontWeight::MEDIUM))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_year(y);
+                    cx.notify();
+                }))
+                .child(y.label())
+        });
+
+        let cards = courses.iter().map(|c| {
+            let dir = c.dir.clone();
+            let id = SharedString::from(format!("course-{}", c.dir.display()));
+            v_flex()
+                .id(id)
+                .w(px(300.))
+                .gap_2()
+                .p_4()
+                .bg(p.bg)
+                .border_1()
+                .border_color(p.border)
+                .rounded(p.radius_lg)
+                .cursor_pointer()
+                .hover(|s| s.border_color(p.muted_fg.opacity(0.5)).shadow_sm())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    match load_manifest(&dir) {
+                        Ok(m) => this.open_course = Some((dir.clone(), m)),
+                        Err(e) => this.notify_err(format!("Cours illisible : {e}")),
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg)
+                        .child(c.fullname.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(ui::badge(p, format!("{} fichiers", c.file_count)))
+                        .child(ui::badge(p, format_size(c.total_size))),
+                )
+                .child(ui::muted(p, format!("Archivé le {}", format_date(c.last_sync))).text_xs())
+        });
+
+        v_flex()
+            .gap_5()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .p_1()
+                            .gap_1()
+                            .rounded(p.radius_lg)
+                            .bg(p.muted)
+                            .children(year_tabs),
+                    )
+                    .child(div().flex_1())
+                    .child(div().w(px(260.)).child(Input::new(&self.search))),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(ui::muted(
+                        p,
+                        format!(
+                            "{} cours · {} fichiers · {}",
+                            self.courses.len(),
+                            total_files,
+                            format_size(total_size)
+                        ),
+                    ))
+                    .child(div().flex_1())
+                    .when_some(self.year, |d, y| {
+                        d.child(
+                            Button::new("export-year")
+                                .label(format!("Exporter {y}"))
+                                .outline()
+                                .small()
+                                .disabled(self.busy || self.syncing)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.export(Scope::Year(y), format!("archive-e-uapv-{y}"), cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(if courses.is_empty() {
+                ui::empty_state(p, "Aucun cours", "Rien ne correspond à ta recherche.").into_any_element()
+            } else {
+                h_flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_4()
+                    .children(cards)
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_course(&self, p: Pal, dir: PathBuf, m: &CourseManifest, cx: &mut Context<Self>) -> AnyElement {
+        // Fichiers groupés par section, dans l'ordre du plan du cours.
+        let mut groups: Vec<(String, Vec<&FileEntry>)> = Vec::new();
+        for f in &m.files {
+            let key = if f.section.is_empty() {
+                f.path
+                    .split('/')
+                    .next()
+                    .filter(|_| f.path.contains('/'))
+                    .unwrap_or("Fichiers")
+                    .to_string()
+            } else {
+                f.section.clone()
+            };
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => v.push(f),
+                None => groups.push((key, vec![f])),
+            }
+        }
+        let order: Vec<&str> = m.outline.iter().map(|s| s.name.as_str()).collect();
+        groups.sort_by_key(|(k, _)| order.iter().position(|o| *o == k.as_str()).unwrap_or(usize::MAX));
+
+        let mut row_ix = 0usize;
+        let sections =
+            groups.into_iter().map(|(name, files)| {
+                let rows: Vec<AnyElement> =
+                    files
+                        .into_iter()
+                        .map(|f| {
+                            row_ix += 1;
+                            let path = dir.join(&f.path);
+                            let file_name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+                            let sub = f.path.rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
+                            h_flex()
+                                .id(("file", row_ix))
+                                .w_full()
+                                .gap_3()
+                                .px_3()
+                                .py_2()
+                                .rounded(p.radius)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.accent))
+                                .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
+                                    cx.open_with_system(&path);
+                                }))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(div().text_sm().text_color(p.fg).truncate().child(file_name))
+                                        .when(!sub.is_empty(), |d| {
+                                            d.child(div().text_xs().text_color(p.muted_fg).truncate().child(sub))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(p.muted_fg)
+                                        .child(format_size(f.size)),
+                                )
+                                .child(div().flex_none().w(px(84.)).text_xs().text_color(p.muted_fg).child(
+                                    format_date(if f.timemodified > 0 { f.timemodified } else { f.added_at }),
+                                ))
+                                .into_any_element()
+                        })
+                        .collect();
+                ui::card(p)
+                    .gap_1()
+                    .p_3()
+                    .child(ui::label(p, name).px_3().py_1())
+                    .children(rows)
+            });
+
+        let open_dir = dir.clone();
+        let plan = dir.join(archiver_core::archive::OUTLINE_MD);
+        let export_dir = dir.clone();
+        let export_name = format!("{} {}", m.fullname, m.year);
+        v_flex()
+            .gap_4()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("back")
+                            .label("← Tous les cours")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.open_course = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("open-plan")
+                            .label("Plan du cours")
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
+                                cx.open_with_system(&plan);
+                            })),
+                    )
+                    .child(
+                        Button::new("open-dir")
+                            .label("Ouvrir le dossier")
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
+                                cx.open_with_system(&open_dir);
+                            })),
+                    )
+                    .child(
+                        Button::new("export-course")
+                            .label("Exporter ce cours")
+                            .outline()
+                            .small()
+                            .disabled(self.busy || self.syncing)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let name = archiver_core::util::safe_name(&export_name, 80);
+                                this.export(Scope::Courses(vec![export_dir.clone()]), name, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(ui::badge(p, m.year.label()))
+                    .when(!m.shortname.is_empty() && m.shortname != m.fullname, |d| {
+                        d.child(ui::badge(p, m.shortname.clone()))
+                    })
+                    .child(ui::badge(p, format!("{} fichiers", m.files.len())))
+                    .child(ui::badge(p, format_size(m.total_size())))
+                    .child(ui::muted(p, format!("Dernier archivage : {}", format_date(m.last_sync))).text_xs()),
+            )
+            .when(m.files.is_empty(), |d| {
+                d.child(ui::empty_state(
+                    p,
+                    "Aucun fichier",
+                    "Ce cours n'avait pas de support téléchargeable.",
+                ))
+            })
+            .children(sections)
+            .into_any_element()
+    }
+
+    fn render_login(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        if self.config.is_logged_in() {
+            return ui::card(p)
+                .child(ui::card_header(
+                    p,
+                    "Compte Moodle",
+                    format!(
+                        "Connecté en tant que {} sur {}",
+                        self.config.account_name.clone().unwrap_or_else(|| "?".into()),
+                        self.config.moodle_url
+                    ),
+                ))
+                .child(
+                    h_flex().gap_2().child(
+                        Button::new("logout")
+                            .label("Se déconnecter")
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.logout();
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .into_any_element();
+        }
+
+        let mode_tab = |id: &'static str, text: &'static str, mode: LoginMode| {
+            let active = self.login_mode == mode;
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded(p.radius)
+                .text_sm()
+                .cursor_pointer()
+                .text_color(if active { p.fg } else { p.muted_fg })
+                .when(active, |d| d.bg(p.bg).shadow_sm().font_weight(FontWeight::MEDIUM))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.login_mode = mode;
+                    this.login_error = None;
+                    cx.notify();
+                }))
+                .child(text)
+        };
+
+        let fields = match self.login_mode {
+            LoginMode::Cas | LoginMode::Direct => v_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(ui::label(p, "Identifiant"))
+                        .child(Input::new(&self.user_input)),
+                )
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(ui::label(p, "Mot de passe"))
+                        .child(Input::new(&self.password_input)),
+                )
+                .child(ui::muted(
+                    p,
+                    if self.login_mode == LoginMode::Cas {
+                        "Le mot de passe sert seulement à te connecter au CAS : il n'est jamais enregistré."
+                    } else {
+                        "Pour un compte Moodle local (sans CAS). Le mot de passe n'est jamais enregistré."
+                    },
+                ))
+                .into_any_element(),
+            LoginMode::Paste => {
+                let url = normalize_url(&Self::input_text(&self.url_input, cx));
+                let launch = if url.is_empty() {
+                    None
+                } else {
+                    Some(auth::launch_url(&url, &self.passport))
+                };
+                v_flex()
+                    .gap_3()
+                    .child(ui::muted(
+                        p,
+                        "Utile si le CAS demande une double authentification. 1. Ouvre la page de connexion \
+                         dans ton navigateur et connecte-toi. 2. À la fin, le navigateur essaie d'ouvrir \
+                         « moodlemobile://token=… » : copie cette adresse (outils de dév F12 > Réseau > \
+                         dernière requête launch.php > en-tête Location). 3. Colle-la ci-dessous.",
+                    ))
+                    .child(
+                        Button::new("open-launch")
+                            .label("Ouvrir la page de connexion")
+                            .outline()
+                            .small()
+                            .disabled(launch.is_none())
+                            .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
+                                if let Some(u) = &launch {
+                                    cx.open_url(u);
+                                }
+                            })),
+                    )
+                    .child(Input::new(&self.paste_input))
+                    .into_any_element()
+            }
+            LoginMode::Key => v_flex()
+                .gap_3()
+                .child(ui::muted(
+                    p,
+                    "Colle une clé copiée depuis Moodle : Préférences > Clés de sécurité (si la page existe).",
+                ))
+                .child(Input::new(&self.paste_input))
+                .into_any_element(),
+        };
+
+        ui::card(p)
+            .child(ui::card_header(
+                p,
+                "Connexion à Moodle",
+                "Une seule fois : l'appli garde ensuite un jeton d'accès en lecture, comme l'app mobile Moodle.",
+            ))
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(ui::label(p, "Adresse du Moodle"))
+                    .child(Input::new(&self.url_input)),
+            )
+            .child(
+                h_flex()
+                    .p_1()
+                    .gap_1()
+                    .rounded(p.radius_lg)
+                    .bg(p.muted)
+                    .child(mode_tab("mode-cas", "ENT (CAS)", LoginMode::Cas))
+                    .child(mode_tab("mode-paste", "Coller l'URL", LoginMode::Paste))
+                    .child(mode_tab("mode-key", "Clé", LoginMode::Key))
+                    .child(mode_tab("mode-direct", "Compte local", LoginMode::Direct)),
+            )
+            .child(fields)
+            .when_some(self.login_error.clone(), |d, e| d.child(ui::banner(p, e, true)))
+            .child(
+                h_flex().child(
+                    Button::new("login")
+                        .label(if self.login_busy {
+                            "Connexion…"
+                        } else {
+                            "Se connecter"
+                        })
+                        .primary()
+                        .loading(self.login_busy)
+                        .disabled(self.login_busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.login(window, cx);
+                            cx.notify();
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_remote(&self, p: Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.config.is_logged_in() {
+            return None;
+        }
+        let rows = self.remote.iter().enumerate().map(|(ix, c)| {
+            let id = c.id;
+            let checked = self.remote_selected.contains(&id);
+            h_flex()
+                .id(("remote", ix))
+                .w_full()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(p.radius)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.accent))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if !this.remote_selected.remove(&id) {
+                        this.remote_selected.insert(id);
+                    }
+                    cx.notify();
+                }))
+                .child(ui::checkbox(p, checked))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .text_color(p.fg)
+                        .truncate()
+                        .child(c.display_name()),
+                )
+        });
+
+        let selected = self.remote_selected.len();
+        let all_selected = selected == self.remote.len() && !self.remote.is_empty();
+        Some(
+            ui::card(p)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(ui::card_header(
+                            p,
+                            "Tes cours sur Moodle",
+                            "Coche les cours à archiver. Tout est rangé dans l'année choisie, sans jamais rien écraser.",
+                        )))
+                        .child(
+                            Button::new("reload-remote")
+                                .label("Actualiser")
+                                .ghost()
+                                .small()
+                                .loading(self.remote_loading)
+                                .disabled(self.remote_loading || self.syncing)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.load_remote_courses(cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when_some(self.remote_error.clone(), |d, e| d.child(ui::banner(p, e, true)))
+                .when(self.remote_loading && self.remote.is_empty(), |d| d.child(ui::muted(p, "Chargement de tes cours…")))
+                .when(!self.remote.is_empty(), |d| {
+                    d.child(
+                        h_flex()
+                            .px_3()
+                            .gap_2()
+                            .child(
+                                Button::new("toggle-all")
+                                    .label(if all_selected { "Tout décocher" } else { "Tout cocher" })
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if all_selected {
+                                            this.remote_selected.clear();
+                                        } else {
+                                            this.remote_selected = this.remote.iter().map(|c| c.id).collect();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(ui::muted(p, format!("{selected} sur {}", self.remote.len())).text_xs()),
+                    )
+                    .child(v_flex().gap_0p5().children(rows))
+                })
+                .child(
+                    h_flex()
+                        .pt_2()
+                        .gap_3()
+                        .items_end()
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .w(px(160.))
+                                .child(ui::label(p, "Année universitaire"))
+                                .child(Input::new(&self.year_input)),
+                        )
+                        .child(
+                            Button::new("start-sync")
+                                .label(format!("Archiver {selected} cours"))
+                                .primary()
+                                .disabled(self.syncing || selected == 0)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.start_sync(cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_progress(&self, p: Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.syncing {
+            return None;
+        }
+        let snap = self.progress.lock().ok()?.clone();
+        let fraction = if snap.course_total == 0 {
+            0.0
+        } else {
+            let within = if snap.files_total == 0 {
+                0.0
+            } else {
+                snap.files_done as f32 / snap.files_total as f32
+            };
+            ((snap.course_index.saturating_sub(1)) as f32 + within) / snap.course_total as f32
+        };
+        let log: Vec<AnyElement> = snap
+            .log
+            .iter()
+            .rev()
+            .take(10)
+            .rev()
+            .map(|l| {
+                div()
+                    .text_xs()
+                    .text_color(p.muted_fg)
+                    .truncate()
+                    .child(l.clone())
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            ui::card(p)
+                .child(ui::card_header(
+                    p,
+                    format!(
+                        "Archivage en cours ({}/{})",
+                        snap.course_index.max(1),
+                        snap.course_total
+                    ),
+                    snap.current_course.clone(),
+                ))
+                .child(ui::progress_bar(p, fraction))
+                .child(
+                    ui::muted(
+                        p,
+                        format!("Fichiers du cours : {}/{}", snap.files_done, snap.files_total),
+                    )
+                    .text_xs(),
+                )
+                .child(v_flex().gap_0p5().p_3().rounded(p.radius).bg(p.muted).children(log))
+                .child(
+                    h_flex().child(Button::new("cancel-sync").label("Arrêter").outline().small().on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.cancel.store(true, Ordering::Relaxed);
+                            cx.notify();
+                        }),
+                    )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_sync(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .gap_5()
+            .max_w(px(760.))
+            .children(self.render_progress(p, cx))
+            .child(self.render_login(p, cx))
+            .children(self.render_remote(p, cx))
+            .into_any_element()
+    }
+
+    fn render_settings(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let dir = self.config.archive_dir();
+        let dir_label = dir.display().to_string();
+        let dark = cx.theme_mode_is_dark();
+        v_flex()
+            .gap_5()
+            .max_w(px(760.))
+            .child(
+                ui::card(p)
+                    .child(ui::card_header(p, "Dossier de l'archive", "Les cours y sont rangés par année, en fichiers normaux : tu peux aussi les ouvrir sans l'appli."))
+                    .child(div().text_sm().text_color(p.fg).px_3().py_2().rounded(p.radius).bg(p.muted).child(dir_label))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("choose-dir").label("Changer…").outline().small().disabled(self.syncing || self.busy).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.choose_archive_dir();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Button::new("open-archive-dir").label("Ouvrir").ghost().small().on_click(cx.listener(
+                                move |_this, _: &ClickEvent, _, cx| {
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    cx.open_with_system(&dir);
+                                },
+                            ))),
+                    ),
+            )
+            .child(
+                ui::card(p)
+                    .child(ui::card_header(
+                        p,
+                        "Ajouter un dossier",
+                        "Un dossier d'archive (copié d'une clé USB par exemple) ou un dossier de cours simple, \
+                         comme celui de moodle_fetch.py. Un dossier simple est rangé dans l'année indiquée. \
+                         Rien n'est remplacé : les fichiers déjà présents sont ignorés.",
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_end()
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .w(px(160.))
+                                    .child(ui::label(p, "Année"))
+                                    .child(Input::new(&self.import_year_input)),
+                            )
+                            .child(
+                                Button::new("import-folder")
+                                    .label("Choisir un dossier…")
+                                    .outline()
+                                    .disabled(self.syncing || self.busy)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.import_folder(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                ui::card(p)
+                    .child(ui::card_header(p, "Apparence", "Clair ou sombre."))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("theme-light").label("Clair").small().selected(!dark).outline().on_click(
+                                cx.listener(|_this, _: &ClickEvent, window, cx| {
+                                    Theme::change(ThemeMode::Light, Some(window), cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Button::new("theme-dark").label("Sombre").small().selected(dark).outline().on_click(
+                                cx.listener(|_this, _: &ClickEvent, window, cx| {
+                                    Theme::change(ThemeMode::Dark, Some(window), cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                ui::card(p)
+                    .child(ui::card_header(p, "Format", "Les exports sont des fichiers .euapv (archive tar) qui reprennent l'arborescence de l'archive. Importer ajoute toujours : un fichier identique est ignoré, un fichier différent au même nom est gardé à côté, « nom (2).pdf »."))
+                    .child(ui::muted(p, format!("Réglages : {}", Config::path().display())).text_xs()),
+            )
+            .into_any_element()
+    }
+}
+
+/// Ajoute « .euapv » si l'utilisateur ne l'a pas tapé.
+fn with_extension(path: PathBuf) -> PathBuf {
+    let has = Path::new(&path).extension().and_then(|e| e.to_str()) == Some(transfer::EXTENSION);
+    if has {
+        path
+    } else {
+        let mut s = path.into_os_string();
+        s.push(format!(".{}", transfer::EXTENSION));
+        PathBuf::from(s)
+    }
+}
+
+/// Petit raccourci pour savoir si le thème est sombre.
+trait ThemeModeExt {
+    fn theme_mode_is_dark(&self) -> bool;
+}
+
+impl ThemeModeExt for gpui::App {
+    fn theme_mode_is_dark(&self) -> bool {
+        matches!(Theme::global(self).mode, ThemeMode::Dark)
+    }
+}
+
+impl Render for ArchiverApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Pal::of(cx);
+        let sidebar = self.render_sidebar(p, cx);
+        let header = self.render_header(p, cx);
+        let toast = self.render_toast(p, cx);
+        let content = match self.page {
+            Page::Archive => self.render_archive(p, cx),
+            Page::Sync => self.render_sync(p, cx),
+            Page::Settings => self.render_settings(p, cx),
+        };
+
+        h_flex().size_full().bg(p.bg).text_color(p.fg).child(sidebar).child(
+            v_flex()
+                .flex_1()
+                .h_full()
+                .min_w(px(0.))
+                .child(header)
+                .children(toast)
+                .child(
+                    div()
+                        .id("content")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .child(div().p_6().child(content)),
+                ),
+        )
+    }
+}

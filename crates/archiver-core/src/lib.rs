@@ -1,0 +1,24 @@
+//! Moteur de l'archiveur e-uapv.
+//!
+//! - [`moodle`] : client de l'API web de Moodle (la même que l'app mobile) et connexion CAS.
+//! - [`archive`] : l'archive locale, rangée par année universitaire, et sa fusion additive.
+//! - [`transfer`] : export d'une archive en fichier `.euapv` et import qui *ajoute* sans jamais
+//!   remplacer ni supprimer.
+//! - [`sync`] : récupération des cours depuis Moodle vers l'archive.
+//!
+//! Le cœur ne dépend d'aucune interface : l'appli GPUI et le petit outil en ligne de commande
+//! `euapv-cli` s'appuient tous les deux dessus.
+
+pub mod archive;
+pub mod config;
+pub mod error;
+pub mod moodle;
+pub mod sync;
+pub mod transfer;
+pub mod util;
+pub mod year;
+
+pub use archive::{Archive, CourseManifest, CourseSummary};
+pub use config::Config;
+pub use error::{Error, Result};
+pub use year::AcademicYear;

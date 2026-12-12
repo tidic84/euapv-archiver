@@ -1,0 +1,176 @@
+//! Petites briques visuelles façon shadcn/ui : cartes, badges, titres, barre de progression.
+//! Les couleurs viennent toutes du thème de gpui-component, pour suivre le mode clair/sombre.
+
+use gpui::{div, prelude::*, px, App, Div, FontWeight, Hsla, Pixels, SharedString};
+use gpui_component::{h_flex, v_flex, ActiveTheme};
+
+/// Les couleurs du thème dont on a besoin, copiées une fois par rendu.
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub bg: Hsla,
+    pub fg: Hsla,
+    pub muted: Hsla,
+    pub muted_fg: Hsla,
+    pub border: Hsla,
+    pub primary: Hsla,
+    pub primary_fg: Hsla,
+    pub accent: Hsla,
+    pub accent_fg: Hsla,
+    pub sidebar: Hsla,
+    pub sidebar_fg: Hsla,
+    pub sidebar_border: Hsla,
+    pub sidebar_accent: Hsla,
+    pub danger: Hsla,
+    pub success: Hsla,
+    pub radius: Pixels,
+    pub radius_lg: Pixels,
+}
+
+impl Pal {
+    pub fn of(cx: &App) -> Self {
+        let t = cx.theme();
+        Pal {
+            bg: t.background,
+            fg: t.foreground,
+            muted: t.muted,
+            muted_fg: t.muted_foreground,
+            border: t.border,
+            primary: t.primary,
+            primary_fg: t.primary_foreground,
+            accent: t.accent,
+            accent_fg: t.accent_foreground,
+            sidebar: t.sidebar,
+            sidebar_fg: t.sidebar_foreground,
+            sidebar_border: t.sidebar_border,
+            sidebar_accent: t.sidebar_accent,
+            danger: t.danger,
+            success: t.success,
+            radius: t.radius,
+            radius_lg: t.radius_lg,
+        }
+    }
+}
+
+/// Carte : fond, bordure fine, coins arrondis, marge intérieure.
+pub fn card(p: Pal) -> Div {
+    v_flex()
+        .w_full()
+        .gap_3()
+        .p_5()
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.border)
+        .rounded(p.radius_lg)
+        .shadow_sm()
+}
+
+/// Titre de carte avec une ligne d'explication en gris.
+pub fn card_header(p: Pal, title: impl Into<SharedString>, description: impl Into<SharedString>) -> Div {
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.fg)
+                .child(title.into()),
+        )
+        .child(div().text_sm().text_color(p.muted_fg).child(description.into()))
+}
+
+pub fn muted(p: Pal, text: impl Into<SharedString>) -> Div {
+    div().text_sm().text_color(p.muted_fg).child(text.into())
+}
+
+pub fn label(p: Pal, text: impl Into<SharedString>) -> Div {
+    div()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.fg)
+        .child(text.into())
+}
+
+/// Petit badge arrondi.
+pub fn badge(p: Pal, text: impl Into<SharedString>) -> Div {
+    div()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.muted)
+        .text_xs()
+        .text_color(p.muted_fg)
+        .child(text.into())
+}
+
+/// Bandeau de message (succès ou erreur).
+pub fn banner(p: Pal, text: impl Into<SharedString>, error: bool) -> Div {
+    let tone = if error { p.danger } else { p.success };
+    h_flex()
+        .w_full()
+        .gap_2()
+        .px_4()
+        .py_2()
+        .rounded(p.radius)
+        .border_1()
+        .border_color(tone.opacity(0.4))
+        .bg(tone.opacity(0.08))
+        .text_sm()
+        .text_color(p.fg)
+        .child(div().size(px(8.)).rounded_full().bg(tone))
+        .child(div().flex_1().child(text.into()))
+}
+
+/// Barre de progression (0.0 à 1.0).
+pub fn progress_bar(p: Pal, fraction: f32) -> Div {
+    let f = fraction.clamp(0.0, 1.0);
+    div()
+        .w_full()
+        .h(px(8.))
+        .rounded_full()
+        .bg(p.muted)
+        .child(div().h_full().rounded_full().bg(p.primary).w(gpui::relative(f)))
+}
+
+/// Case à cocher dessinée à la main (carré arrondi, coche ✓).
+pub fn checkbox(p: Pal, checked: bool) -> Div {
+    let base = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded(px(4.))
+        .border_1();
+    if checked {
+        base.bg(p.primary)
+            .border_color(p.primary)
+            .text_color(p.primary_fg)
+            .text_xs()
+            .child("✓")
+    } else {
+        base.border_color(p.muted_fg.opacity(0.6))
+    }
+}
+
+/// Espace vide centré, pour les listes vides.
+pub fn empty_state(p: Pal, title: impl Into<SharedString>, text: impl Into<SharedString>) -> Div {
+    v_flex()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .py_12()
+        .border_1()
+        .border_color(p.border)
+        .rounded(p.radius_lg)
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.fg)
+                .child(title.into()),
+        )
+        .child(div().text_sm().text_color(p.muted_fg).child(text.into()))
+}

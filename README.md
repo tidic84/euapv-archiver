@@ -1,4 +1,137 @@
-# moodle-fetch
+# Archiveur e-uapv
+
+Les cours de e-uapv (le Moodle de l'Université d'Avignon) sont remis à zéro chaque
+année : une fois l'année finie, on n'a plus accès aux anciens supports. L'archiveur
+les garde sur ton ordinateur, **rangés par année universitaire**, pour toujours.
+
+C'est une appli de bureau locale, écrite entièrement en Rust, avec une interface
+épurée façon shadcn/ui ([GPUI](https://gpui.rs/) + [gpui-component](https://github.com/longbridge/gpui-component)).
+C'est la première brique d'un futur ENT personnel (cours par année, emploi du temps…).
+
+## Ce qu'elle fait
+
+- **Synchroniser** : connexion à Moodle (CAS de la fac, URL collée ou clé), choix des
+  cours, archivage dans l'année choisie (l'année en cours par défaut). Relancer ne
+  télécharge que ce qui est nouveau ou a changé.
+- **Parcourir** : les années dans la barre latérale, une fiche par cours, les fichiers
+  rangés par section. Un clic ouvre le fichier avec l'appli du système.
+- **Exporter** : toute l'archive, une année ou un seul cours, dans un fichier `.euapv`.
+- **Importer** : un `.euapv`, un dossier d'archive ou un dossier de cours simple (comme
+  celui de `moodle_fetch.py`). L'import **ajoute toujours, il ne remplace jamais** :
+  - un cours absent est ajouté ;
+  - un cours déjà présent (même année, même cours Moodle ou même nom) reçoit seulement
+    les fichiers qui lui manquent ;
+  - un fichier identique (même empreinte SHA-256) est ignoré ;
+  - un fichier différent qui porte le même nom est gardé à côté : `cm1 (2).pdf`.
+  Rien n'est jamais supprimé, ni par l'import, ni par la synchronisation.
+
+## Installer et lancer
+
+Il faut Rust (stable récent) : <https://rustup.rs>.
+
+**Linux** : GPUI a besoin de quelques bibliothèques système. Sous Ubuntu / Debian :
+
+```bash
+sudo apt install pkg-config cmake clang libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev \
+  libfreetype6-dev libzstd-dev libasound2-dev libssl-dev
+```
+
+**macOS** : Xcode (pas seulement les outils en ligne de commande) pour Metal.
+**Windows** : rien de plus que Rust et les outils de build MSVC.
+
+Puis :
+
+```bash
+git clone https://github.com/tidic84/euapv-archiver
+cd euapv-archiver
+cargo run --release -p archiver-app        # l'appli
+```
+
+La première compilation est longue (GPUI est gros), les suivantes sont rapides.
+L'exécutable est ensuite dans `target/release/euapv-archiver`.
+
+## Première utilisation
+
+1. Onglet **Synchroniser** : colle l'adresse de ton Moodle (le début de l'adresse,
+   avant `/my/` ou `/course/`), puis connecte-toi avec ton identifiant ENT.
+   - Le mot de passe sert seulement à la connexion au CAS : il n'est **jamais** enregistré.
+     L'appli garde un jeton d'accès en lecture, comme l'app mobile Moodle, dans
+     `~/.config/euapv-archiver/config.json` (lisible par toi seul).
+   - Si le CAS demande une double authentification, choisis **Coller l'URL** et suis
+     les trois étapes affichées.
+2. Coche les cours, vérifie l'année (ex. `2025-2026`) et clique **Archiver**.
+3. Onglet **Archive** : tes cours, année par année.
+
+À faire chaque année avant la remise à zéro : une synchronisation, et c'est gardé.
+
+## Où sont les fichiers
+
+Par défaut dans `~/Documents/Archive e-uapv` (modifiable dans **Réglages**) :
+
+```
+Archive e-uapv/
+  archive.json                       marqueur de format
+  2025-2026/
+    PROGRAMMATION DES SYSTÈMES …/
+      _archive.json                  manifeste : fichiers, empreintes, plan du cours
+      _plan_du_cours.md              sections, annonces et liens, lisibles sans l'appli
+      00 - Généralités/cm1.pdf
+      01 - TP/TP 1/sujet.pdf
+  2026-2027/
+    …
+```
+
+Ce sont des fichiers normaux : tu peux les ouvrir, les sauvegarder ou les copier sans
+l'appli. Un fichier `.euapv` est une archive tar de cette même arborescence.
+
+## En ligne de commande
+
+Le même moteur existe en ligne de commande, pratique pour les scripts :
+
+```bash
+cargo run --release -p archiver-core --bin euapv-cli -- --help
+euapv-cli login --url https://ADRESSE-DU-MOODLE
+euapv-cli sync --year 2025-2026
+euapv-cli export ~/archive.euapv
+euapv-cli import ~/archive-d-un-ami.euapv
+euapv-cli import ~/cours --year 2024-2025   # un ancien dossier de moodle_fetch.py
+```
+
+## Organisation du code
+
+```
+crates/
+  archiver-core/     le moteur, sans interface
+    src/moodle/      client de l'API Moodle et connexion (CAS, URL collée, clé)
+    src/archive.rs   archive par année, manifestes, ajout sans écrasement
+    src/sync.rs      Moodle → archive
+    src/transfer.rs  export .euapv, import additif
+    src/year.rs      année universitaire (bascule en août)
+    src/bin/cli.rs   euapv-cli
+    tests/           export puis import, import de dossier simple
+  archiver-app/      l'interface GPUI
+    src/app.rs       fenêtre, pages Archive / Synchroniser / Réglages
+    src/ui.rs        cartes, badges, barre de progression façon shadcn
+```
+
+Tests du moteur : `cargo test -p archiver-core`.
+
+Choix faits par défaut (modifiables plus tard) :
+- L'année d'un archivage est l'année universitaire en cours (bascule le 1er août),
+  modifiable avant de lancer. Les noms des cours e-uapv ne contiennent pas l'année.
+- Les versions de GPUI (0.2.2) et de gpui-component (0.5.1) sont figées : leur API
+  change vite.
+- Pas de compression dans les `.euapv` : les PDF et diapos le sont déjà.
+
+---
+
+# Outils Python d'origine
+
+Les scripts Python ci-dessous restent disponibles : `moodle_fetch.py` (téléchargement en
+ligne de commande) et `moodle_mcp.py` (connecteur MCP pour Claude).
+
+## moodle-fetch
 
 Télécharge les supports de tous tes cours Moodle (PDF, diapos, dossiers, pages,
 annonces) dans un dossier par cours, pour pouvoir les réviser ensuite.
