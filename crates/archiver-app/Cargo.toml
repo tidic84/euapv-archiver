@@ -1,12 +1,12 @@
 [package]
 name = "archiver-app"
-description = "Interface de bureau (GPUI) de l'archiveur e-uapv"
+description = "Agora : interface de bureau (GPUI) pour tes cours de l'UAPV"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "euapv-archiver"
+name = "agora"
 path = "src/main.rs"
 
 [dependencies]
@@ -16,3 +16,7 @@ gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 anyhow = "1"
 rfd = "0.15"
+
+# Icône de l'exécutable (et de la fenêtre : GPUI charge la ressource n° 1).
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

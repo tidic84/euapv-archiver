@@ -1,8 +1,33 @@
 //! Petites briques visuelles façon shadcn/ui : cartes, badges, titres, barre de progression.
 //! Les couleurs viennent toutes du thème de gpui-component, pour suivre le mode clair/sombre.
 
-use gpui::{div, prelude::*, px, App, Div, FontWeight, Hsla, Pixels, SharedString};
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use std::sync::{Arc, OnceLock};
+
+use gpui::{div, img, prelude::*, px, App, Div, FontWeight, Hsla, Image, ImageFormat, Img, Pixels, SharedString};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Theme};
+
+/// Taille du texte de base (gpui-component met 16 px) : toute l'interface est un peu plus petite.
+pub const BASE_TEXT: f32 = 14.0;
+
+/// Applique la taille du texte de base. À refaire après chaque changement de thème, qui la remet
+/// à sa valeur par défaut.
+pub fn apply_text_size(cx: &mut App) {
+    cx.global_mut::<Theme>().font_size = px(BASE_TEXT);
+}
+
+/// Le logo d'Agora (portique grec sur fond indigo), à la taille voulue.
+pub fn logo(size: f32) -> Img {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    let image = LOGO
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../assets/agora-64.png").to_vec(),
+            ))
+        })
+        .clone();
+    img(image).size(px(size)).flex_none()
+}
 
 /// Les couleurs du thème dont on a besoin, copiées une fois par rendu.
 #[derive(Clone, Copy)]

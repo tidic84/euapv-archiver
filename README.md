@@ -1,4 +1,9 @@
-# Archiveur e-uapv
+# Agora
+
+<img src="crates/archiver-app/assets/agora.png" width="96" alt="Logo d'Agora">
+
+Agora (anciennement « Archiveur e-uapv ») réunit tes cours e-uapv, ton emploi du temps et ton
+archive de l'Université d'Avignon.
 
 Les cours de e-uapv (le Moodle de l'Université d'Avignon) sont remis à zéro chaque
 année : une fois l'année finie, on n'a plus accès aux anciens supports. L'archiveur
@@ -60,7 +65,7 @@ cargo run --release -p archiver-app        # l'appli
 ```
 
 La première compilation est longue (GPUI est gros), les suivantes sont rapides.
-L'exécutable est ensuite dans `target/release/euapv-archiver`.
+L'exécutable est ensuite dans `target/release/agora` (`agora.exe` sous Windows).
 
 ## Première utilisation
 

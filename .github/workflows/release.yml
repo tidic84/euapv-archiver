@@ -62,18 +62,18 @@ jobs:
       - name: Empaqueter (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
-          NAME="euapv-archiver-${TAG}-${{ matrix.target }}"
+          NAME="agora-${TAG}-${{ matrix.target }}"
           mkdir "$NAME"
-          cp target/${{ matrix.triple }}/release/euapv-archiver target/${{ matrix.triple }}/release/euapv-cli README.md "$NAME/"
+          cp target/${{ matrix.triple }}/release/agora target/${{ matrix.triple }}/release/euapv-cli README.md "$NAME/"
           tar czf "$NAME.tar.gz" "$NAME"
           echo "ASSET=$NAME.tar.gz" >> "$GITHUB_ENV"
       - name: Empaqueter (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "euapv-archiver-$env:TAG-${{ matrix.target }}"
+          $name = "agora-$env:TAG-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/${{ matrix.triple }}/release/euapv-archiver.exe, target/${{ matrix.triple }}/release/euapv-cli.exe, README.md $name
+          Copy-Item target/${{ matrix.triple }}/release/agora.exe, target/${{ matrix.triple }}/release/euapv-cli.exe, README.md $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           "ASSET=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - uses: actions/upload-artifact@v4
@@ -98,4 +98,4 @@ jobs:
         run: |
           ls -l dist
           gh release create "$TAG" dist/* --repo "${{ github.repository }}" \
-            --title "Archiveur e-uapv $TAG" --generate-notes
+            --title "Agora $TAG" --generate-notes

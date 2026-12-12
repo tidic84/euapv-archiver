@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! Archiveur e-uapv : appli de bureau en Rust (GPUI + gpui-component, style shadcn).
+//! Agora : tes cours de l'UAPV, ton emploi du temps et ton archive, appli de bureau en Rust
+//! (GPUI + gpui-component, style shadcn).
 
 mod app;
 mod ui;
@@ -13,12 +14,13 @@ fn main() {
     app.run(move |cx: &mut App| {
         // Indispensable avant d'utiliser les composants (thème, raccourcis des champs texte...).
         gpui_component::init(cx);
+        ui::apply_text_size(cx);
 
         let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Archiveur e-uapv".into()),
+                title: Some("Agora".into()),
                 ..Default::default()
             }),
             window_min_size: Some(size(px(860.), px(560.))),

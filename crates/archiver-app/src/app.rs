@@ -974,23 +974,22 @@ impl ArchiverApp {
             .p_3()
             .gap_1()
             .child(
-                v_flex()
-                    .px_3()
-                    .pt_2()
-                    .pb_4()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.sidebar_fg)
-                            .child("Archiveur"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted_fg)
-                            .child("Tes cours e-uapv, année après année"),
-                    ),
+                h_flex().px_3().pt_2().pb_4().gap_2p5().child(ui::logo(30.)).child(
+                    v_flex()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.sidebar_fg)
+                                .child("Agora"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted_fg)
+                                .child("Tes cours à l'UAPV, année après année"),
+                        ),
+                ),
             )
             .child(nav("nav-archive", "Archive", Page::Archive, self.page == Page::Archive))
             .child(nav(
@@ -2620,12 +2619,14 @@ impl ArchiverApp {
                             .child(Button::new("theme-light").label("Clair").small().selected(!dark).outline().on_click(
                                 cx.listener(|_this, _: &ClickEvent, window, cx| {
                                     Theme::change(ThemeMode::Light, Some(window), cx);
+                                    ui::apply_text_size(cx);
                                     cx.notify();
                                 }),
                             ))
                             .child(Button::new("theme-dark").label("Sombre").small().selected(dark).outline().on_click(
                                 cx.listener(|_this, _: &ClickEvent, window, cx| {
                                     Theme::change(ThemeMode::Dark, Some(window), cx);
+                                    ui::apply_text_size(cx);
                                     cx.notify();
                                 }),
                             )),

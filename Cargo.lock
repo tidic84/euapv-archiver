@@ -107,6 +107,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "archiver-core",
+ "embed-resource",
  "gpui",
  "gpui-component",
  "rfd",

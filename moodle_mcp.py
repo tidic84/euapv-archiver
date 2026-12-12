@@ -388,7 +388,7 @@ def search_files(query: str, course: str | None = None, max_results: int = 20) -
 
 # --------------------------------------------------------------------------- emploi du temps
 #
-# Le même que dans l'appli Archiveur e-uapv : ses liens iCal, ses matières masquées et ses
+# Le même que dans l'appli Agora : ses liens iCal, ses matières masquées et ses
 # calendriers gardés sur le disque (export HYPERPLANNING de edt.univ-avignon.fr). Du lundi au
 # vendredi, à l'heure de Paris.
 
@@ -573,7 +573,7 @@ def timetable_events():
     links = cfg.get("timetable_links") or []
     if not links:
         raise RuntimeError("Aucun emploi du temps : colle ton lien iCal dans l'appli "
-                           "Archiveur e-uapv (page Emploi du temps).")
+                           "Agora (page Emploi du temps).")
     hidden = set(cfg.get("timetable_hidden") or [])
     events, warnings = [], []
     for link in links:
@@ -646,7 +646,7 @@ def timetable(week: int = 0) -> str:
     """Emploi du temps d'une semaine, du lundi au vendredi, à l'heure de Paris.
 
     week : 0 = cette semaine, 1 = la suivante, -1 = la précédente…
-    Ce sont les cours de l'appli Archiveur e-uapv (matières masquées exclues). Les
+    Ce sont les cours de l'appli Agora (matières masquées exclues). Les
     évaluations (contrôles, examens, oraux) sont marquées [ÉVALUATION].
     """
     events, warnings = timetable_events()
