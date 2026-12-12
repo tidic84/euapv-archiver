@@ -5,6 +5,9 @@ name: Release
 on:
   release:
     types: [published]
+  # Essai de compilation sur les branches de travail, sans rien publier.
+  push:
+    branches: ["claude/**"]
   workflow_dispatch:
     inputs:
       tag:
@@ -42,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.TAG || github.sha }}
       - name: Bibliothèques système de GPUI
         if: runner.os == 'Linux'
         run: |
@@ -59,7 +62,7 @@ jobs:
       - name: Empaqueter (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
-          NAME="euapv-archiver-${TAG}-${{ matrix.target }}"
+          NAME="euapv-archiver-${TAG:-dev}-${{ matrix.target }}"
           mkdir "$NAME"
           cp target/release/euapv-archiver target/release/euapv-cli README.md "$NAME/"
           tar czf "$NAME.tar.gz" "$NAME"
@@ -68,12 +71,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "euapv-archiver-$env:TAG-${{ matrix.target }}"
+          $tag = if ($env:TAG) { $env:TAG } else { "dev" }
+          $name = "euapv-archiver-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target/release/euapv-archiver.exe, target/release/euapv-cli.exe, README.md $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           "ASSET=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Attacher à la release
+        if: env.TAG != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
