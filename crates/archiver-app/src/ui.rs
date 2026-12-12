@@ -116,6 +116,20 @@ pub fn badge_new(p: Pal, text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// Badge plein, rouge : ce qui demande de l'attention (une évaluation).
+pub fn badge_alert(p: Pal, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .bg(p.danger)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(gpui::white())
+        .child(text.into())
+}
+
 /// Bandeau de message (succès ou erreur).
 pub fn banner(p: Pal, text: impl Into<SharedString>, error: bool) -> Div {
     let tone = if error { p.danger } else { p.success };

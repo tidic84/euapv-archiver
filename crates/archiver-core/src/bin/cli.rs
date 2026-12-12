@@ -211,11 +211,12 @@ fn timetable_cmd(a: &mut Args, cfg: &mut Config) -> Result<()> {
                             timetable::format_hm(timetable::to_paris(e.end))
                         )
                     };
-                    let extra: Vec<&str> = [e.kind.as_str(), e.room.as_str(), e.group.as_str()]
+                    let extra: Vec<&str> = [e.kind.as_str(), e.room.as_str(), e.group.as_str(), e.memo.as_str()]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect();
-                    println!("  {when}  {}  {}", e.subject, extra.join(" · "));
+                    let flag = if e.is_evaluation() { "[ÉVALUATION] " } else { "" };
+                    println!("  {when}  {flag}{}  {}", e.subject, extra.join(" · "));
                 }
             }
         }

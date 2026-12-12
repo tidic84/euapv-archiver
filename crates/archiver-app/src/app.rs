@@ -1734,6 +1734,11 @@ impl ArchiverApp {
         let this_week = timetable::week_of(now);
         let week = self.tt_week;
         let hidden = self.config.timetable_hidden.len();
+        let evaluations = timetable::week_days(&self.tt_events, &self.config.timetable_hidden, week)
+            .iter()
+            .flat_map(|(_, list)| list.iter())
+            .filter(|e| e.is_evaluation())
+            .count();
         let feeds_error = self.tt_feeds.iter().any(|f| f.error.is_some());
         let status = if self.tt_loading {
             "Mise à jour…".to_string()
@@ -1801,6 +1806,15 @@ impl ArchiverApp {
                     .text_color(p.fg)
                     .child(timetable::format_week(week)),
             )
+            .when(evaluations > 0 && !self.tt_customize, |d| {
+                d.child(ui::badge_alert(
+                    p,
+                    format!(
+                        "{evaluations} évaluation{} cette semaine",
+                        if evaluations > 1 { "s" } else { "" }
+                    ),
+                ))
+            })
             .child(div().flex_1())
             .child(ui::muted(p, status).text_xs())
             .child(
@@ -2261,15 +2275,19 @@ impl ArchiverApp {
 }
 
 /// Un créneau dans la grille : placé à son heure, coloré selon sa matière ; côte à côte s'il en
-/// chevauche d'autres (`lane` sur `lanes`), estompé une fois passé.
+/// chevauche d'autres (`lane` sur `lanes`), estompé une fois passé. Une évaluation ressort : cadre
+/// et fond rouges, badge « ÉVALUATION », la couleur de sa matière gardée en pastille.
 fn event_block(p: Pal, e: &Event, hue: f32, top: f32, height: f32, lane: usize, lanes: usize, past: bool) -> gpui::Div {
     let accent = gpui::hsla(hue, 0.65, 0.55, 1.0);
+    let eval = e.is_evaluation();
     let time = format!(
         "{} – {}",
         timetable::format_hm(timetable::to_paris(e.start)),
         timetable::format_hm(timetable::to_paris(e.end))
     );
-    let detail: Vec<&str> = [e.kind.as_str(), e.room.as_str()]
+    // Le badge dit déjà que c'est une évaluation : inutile de répéter le type.
+    let kind = if eval { "" } else { e.kind.as_str() };
+    let detail: Vec<&str> = [kind, e.room.as_str(), e.memo.as_str()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
@@ -2278,6 +2296,26 @@ fn event_block(p: Pal, e: &Event, hue: f32, top: f32, height: f32, lane: usize, 
         .filter(|s| !s.is_empty())
         .collect();
     let width = 1.0 / lanes.max(1) as f32;
+    let card = v_flex()
+        .size_full()
+        .overflow_hidden()
+        .gap_0p5()
+        .px_2()
+        .py_1()
+        .rounded(px(6.));
+    let card = if eval {
+        card.border_2().border_color(p.danger).bg(p.danger.opacity(0.18))
+    } else {
+        card.border_l_4()
+            .border_color(accent)
+            .bg(gpui::hsla(hue, 0.6, 0.5, 0.16))
+    };
+    let subject = div()
+        .text_sm()
+        .font_weight(if eval { FontWeight::BOLD } else { FontWeight::MEDIUM })
+        .text_color(p.fg)
+        .line_clamp(2)
+        .child(e.subject.clone());
     div()
         .absolute()
         .top(px(top + 1.0))
@@ -2286,35 +2324,36 @@ fn event_block(p: Pal, e: &Event, hue: f32, top: f32, height: f32, lane: usize, 
         .w(gpui::relative(width))
         .px_1()
         .child(
-            v_flex()
-                .size_full()
-                .overflow_hidden()
-                .gap_0p5()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .border_l_4()
-                .border_color(accent)
-                .bg(gpui::hsla(hue, 0.6, 0.5, 0.16))
-                .when(past, |d| d.opacity(0.5))
+            card.when(past, |d| d.opacity(0.5))
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(accent)
-                        .child(time),
+                    h_flex()
+                        .flex_none()
+                        .flex_wrap()
+                        .gap_1()
+                        .when(eval, |d| d.child(ui::badge_alert(p, "ÉVALUATION")))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if eval { p.danger } else { accent })
+                                .child(time),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.fg)
-                        .line_clamp(2)
-                        .child(e.subject.clone()),
-                )
+                .child(if eval {
+                    h_flex()
+                        .flex_none()
+                        .w_full()
+                        .gap_1p5()
+                        .child(div().flex_none().size(px(8.)).rounded_full().bg(accent))
+                        .child(subject.flex_1().min_w(px(0.)))
+                        .into_any_element()
+                } else {
+                    subject.flex_none().into_any_element()
+                })
                 .when(!detail.is_empty(), |d| {
                     d.child(
                         div()
+                            .flex_none()
                             .w_full()
                             .text_xs()
                             .text_color(p.muted_fg)
@@ -2325,6 +2364,7 @@ fn event_block(p: Pal, e: &Event, hue: f32, top: f32, height: f32, lane: usize, 
                 .when(!who.is_empty(), |d| {
                     d.child(
                         div()
+                            .flex_none()
                             .w_full()
                             .text_xs()
                             .text_color(p.muted_fg)

@@ -46,12 +46,22 @@ pub struct Event {
     pub group: String,
     pub teacher: String,
     pub room: String,
+    /// « Mémo » de la description (« ORAL TP6 », « Partiel »…).
+    pub memo: String,
 }
 
 impl Event {
     /// Clé de la matière, pour la masquer : sans accents ni majuscules.
     pub fn subject_key(&self) -> String {
         subject_key(&self.subject)
+    }
+
+    /// Une évaluation (contrôle, examen, oral…) : l'export la marque « Type : Evaluation ».
+    pub fn is_evaluation(&self) -> bool {
+        let kind = fold(&self.kind);
+        ["eval", "exam", "partiel", "controle"]
+            .iter()
+            .any(|w| kind.starts_with(w))
     }
 }
 
@@ -244,6 +254,7 @@ fn build_event(props: &[(String, String, String)]) -> Option<Event> {
         group: field(&description, &["td", "groupe", "groupes"]),
         teacher: field(&description, &["enseignant*"]),
         room,
+        memo: field(&description, &["memo"]),
     })
 }
 
@@ -631,7 +642,7 @@ UID:Cours-2-G2\r\n\
 DTSTART:20261215T100000\r\n\
 DTEND:20261215T120000\r\n\
 SUMMARY:OPTION ROBOTIQUE - MARTIN Paul - CM\r\n\
-DESCRIPTION:Matière : OPTION ROBOTIQUE\\nEnseignant : MARTIN Paul\\nType : CM\\n\r\n\
+DESCRIPTION:Matière : OPTION ROBOTIQUE\\nEnseignant : MARTIN Paul\\nType : Evaluation\\nMémo : ORAL TP6\\n\r\n\
 END:VEVENT\r\n\
 BEGIN:VEVENT\r\n\
 UID:Ferie-1\r\n\
@@ -679,7 +690,12 @@ END:VCALENDAR\r\n";
         assert_eq!(format_hm(to_paris(td.start)), "08:30");
         assert_eq!(format_hm(to_paris(td.end)), "10:30");
         let cm = &cal.events[1];
-        assert_eq!((cm.subject.as_str(), cm.kind.as_str()), ("OPTION ROBOTIQUE", "CM"));
+        assert_eq!(
+            (cm.subject.as_str(), cm.kind.as_str()),
+            ("OPTION ROBOTIQUE", "Evaluation")
+        );
+        assert!(cm.is_evaluation() && !td.is_evaluation());
+        assert_eq!(cm.memo, "ORAL TP6");
         assert_eq!(format_hm(to_paris(cm.start)), "10:00");
         let holiday = &cal.events[2];
         assert!(holiday.all_day);
@@ -763,6 +779,7 @@ END:VCALENDAR\r\n";
             group: String::new(),
             teacher: String::new(),
             room: String::new(),
+            memo: String::new(),
         };
         // 8-10 et 9-11 se chevauchent ; 10-12 reprend la colonne libérée ; 14-15 est seul.
         let day = vec![slot(8, 10), slot(9, 11), slot(10, 12), slot(14, 15)];
