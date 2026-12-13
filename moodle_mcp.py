@@ -17,6 +17,8 @@ Outils exposés :
   read_archive_file   texte d'un fichier rangé dans un .zip, sans tout extraire
   extract_archive     extrait un .zip sur le disque (pour copier/lancer les fichiers)
   local_path          chemin absolu d'un fichier sur le PC qui fait tourner le serveur
+  download_link       lien de téléchargement temporaire (fichier, .zip ou fichier d'un .zip)
+  read_binary         contenu brut en base64 par morceaux, à reconstituer ailleurs
   timetable           emploi du temps d'une semaine (celui de l'appli, matières masquées exclues)
   upcoming_evaluations  évaluations (contrôles, examens, oraux) des prochains jours
   list_mails / read_mail / search_mails  boîte mail de la fac (si Agora garde le mot de passe)
@@ -48,6 +50,7 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -89,9 +92,12 @@ mcp = MCPServer(
         "read_archive_file lit un fichier texte ou un support rangé dedans (code, csv, "
         "notebook, pdf...) sans rien extraire ; les fichiers binaires (images, modèles, "
         "données compressées) ne sont jamais renvoyés en texte. Pour s'en servir en local "
-        "(les copier, lancer le code du TP), extract_archive extrait le .zip sur le PC du "
-        "serveur et donne le chemin absolu de chaque fichier ; local_path donne le chemin "
-        "absolu de n'importe quel fichier de cours. Ces chemins ne servent que sur ce PC."),
+        "(les copier, lancer le code du TP) depuis une AUTRE machine, download_link donne "
+        "un lien temporaire à récupérer avec curl (une archive entière, ou un seul fichier "
+        "dedans avec member), avec son sha256 ; si curl est impossible, read_binary renvoie "
+        "le contenu en base64 par morceaux (offset, next_offset) à recoller dans l'ordre. "
+        "Sur la machine du serveur elle-même, extract_archive extrait le .zip et donne le "
+        "chemin absolu de chaque fichier, et local_path le chemin de n'importe quel fichier."),
 )
 
 
@@ -542,27 +548,9 @@ def _check_bomb(infos):
     return total
 
 
-def member_text(zpath, z, info):
-    kind = member_kind(z, info)
-    if kind == "binaire" or kind == "archive":
-        raise ValueError(
-            f"{info.filename} est un fichier {'zip' if kind == 'archive' else 'binaire'} "
-            f"({_human(info.file_size)}) : il n'est pas renvoyé en texte. "
-            "Extrais l'archive avec extract_archive pour t'en servir sur le PC.")
+def materialize(zpath, z, info):
+    """Copie un fichier de l'archive dans le cache (une seule fois) et renvoie son chemin."""
     _check_bomb([info])
-    if kind == "texte":
-        if info.file_size > ZIP_MAX_TEXT:
-            raise ValueError(f"{info.filename} fait {_human(info.file_size)} : trop gros pour "
-                             "être lu ici. Extrais l'archive avec extract_archive.")
-        data = z.read(info)
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return data.decode("cp1252", errors="replace")
-    # Support (pdf, docx, pptx…) : extrait à part dans le cache, puis lu comme les autres.
-    if info.file_size > ZIP_MAX_DOC:
-        raise ValueError(f"{info.filename} fait {_human(info.file_size)} : trop gros pour être "
-                         "lu ici. Extrais l'archive avec extract_archive.")
     st = zpath.stat()
     key = hashlib.sha1(f"{zpath}|{st.st_mtime_ns}|{info.filename}".encode()).hexdigest()
     out = ROOT / ".moodle-fetch-text" / "zip" / key / Path(info.filename).name
@@ -573,6 +561,32 @@ def member_text(zpath, z, info):
             for block in iter(lambda: src.read(1 << 20), b""):
                 dst.write(block)
         tmp.replace(out)
+    return out
+
+
+def member_text(zpath, z, info):
+    kind = member_kind(z, info)
+    if kind == "binaire" or kind == "archive":
+        raise ValueError(
+            f"{info.filename} est un fichier {'zip' if kind == 'archive' else 'binaire'} "
+            f"({_human(info.file_size)}) : il n'est pas renvoyé en texte. "
+            "Récupère-le avec download_link (ou read_binary), ou extract_archive sur le "
+            "PC du serveur.")
+    _check_bomb([info])
+    if kind == "texte":
+        if info.file_size > ZIP_MAX_TEXT:
+            raise ValueError(f"{info.filename} fait {_human(info.file_size)} : trop gros pour "
+                             "être lu ici : récupère-le avec download_link.")
+        data = z.read(info)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("cp1252", errors="replace")
+    # Support (pdf, docx, pptx…) : extrait à part dans le cache, puis lu comme les autres.
+    if info.file_size > ZIP_MAX_DOC:
+        raise ValueError(f"{info.filename} fait {_human(info.file_size)} : trop gros pour être "
+                         "lu ici : récupère-le avec download_link.")
+    out = materialize(zpath, z, info)
     return cached_text(out)
 
 
@@ -692,6 +706,139 @@ def local_path(path: str = "") -> str:
     if p.suffix.lower() == ".zip":
         info += "\t(archive : vois list_archive ou extract_archive)"
     return info
+
+
+# --------------------------------------------------------------------------- envoi de fichiers
+#
+# Pour une session Claude qui tourne sur une AUTRE machine (elle passe par l'adresse
+# Tailscale) : un lien de téléchargement temporaire (le plus simple, un seul curl même
+# pour 50 Mo), ou le contenu brut par morceaux en base64 si elle ne peut rien télécharger.
+
+PUBLIC_HOST = ""        # nom Tailscale du PC (--public-host)
+LOCAL_PORT = 8765
+SECRET = ""
+DOWNLOADS = {}          # jeton -> (chemin, nom, expiration)
+DOWNLOAD_TTL = 3600
+CHUNK_DEFAULT = 48 * 1024
+CHUNK_MAX = 512 * 1024
+_SHA_CACHE = {}
+
+
+def source_file(path, member=None):
+    """Fichier de cours, ou fichier rangé dans une archive (copié dans le cache)."""
+    p = safe_path(path)
+    if not member:
+        return p, p.name
+    if not zipfile.is_zipfile(p):
+        raise ValueError(f"{path} n'est pas une archive .zip : enlève member.")
+    with zipfile.ZipFile(p) as z:
+        info = find_member(z, member)
+        return materialize(p, z, info), Path(info.filename).name
+
+
+def sha256_of(p):
+    st = p.stat()
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    if key not in _SHA_CACHE:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        _SHA_CACHE[key] = h.hexdigest()
+    return _SHA_CACHE[key]
+
+
+@mcp.tool(annotations=READ)
+def download_link(path: str, member: str | None = None) -> str:
+    """Lien de téléchargement temporaire (1 h) d'un fichier de cours, d'une archive .zip
+    entière ou d'un fichier rangé dedans, pour le récupérer sur une AUTRE machine avec
+    curl. C'est le moyen à préférer pour les binaires et les gros fichiers.
+
+    path : chemin donné par list_files. member : un fichier dans l'archive (vois
+    list_archive), ou rien pour le fichier lui-même.
+    """
+    src, name = source_file(path, member)
+    now = time.time()
+    for k in [k for k, v in DOWNLOADS.items() if v[2] < now]:
+        DOWNLOADS.pop(k, None)
+    token = secrets.token_urlsafe(16)
+    DOWNLOADS[token] = (src, name, now + DOWNLOAD_TTL)
+    quoted = urllib.parse.quote(name)
+    rel = f"/{SECRET}/download/{token}/{quoted}"
+    size, digest = src.stat().st_size, sha256_of(src)
+    lines = [f"{name} : {_human(size)}, sha256 {digest}"]
+    if PUBLIC_HOST and "TON-PC" not in PUBLIC_HOST:
+        lines.append(f"Lien (valable 1 h) : https://{PUBLIC_HOST}{rel}")
+        lines.append(f"curl -fL -o '{name}' 'https://{PUBLIC_HOST}{rel}'")
+    else:
+        lines.append("Adresse Tailscale du serveur inconnue (Réglages › Serveur MCP dans Agora) : "
+                     f"mets-la devant {rel}")
+    lines.append(f"Sur le PC du serveur lui-même : http://127.0.0.1:{LOCAL_PORT}{rel}")
+    lines.append("Vérifie ensuite avec sha256sum. Le lien contient le secret du connecteur : "
+                 "ne le montre pas ailleurs.")
+    return "\n".join(lines)
+
+
+@mcp.tool(annotations=READ)
+def read_binary(path: str, member: str | None = None, offset: int = 0,
+                length: int = CHUNK_DEFAULT) -> str:
+    """Contenu brut d'un fichier, en base64, par morceaux : pour reconstituer un binaire
+    sur une autre machine quand download_link n'est pas utilisable (beaucoup d'appels
+    pour un gros fichier). Décode chaque morceau et ajoute-le au fichier dans l'ordre,
+    puis compare le sha256.
+
+    path : chemin donné par list_files. member : un fichier dans l'archive, ou rien.
+    offset : octet de départ. length : taille du morceau en octets (512 Kio au plus).
+    """
+    import base64
+    src, name = source_file(path, member)
+    size = src.stat().st_size
+    offset = max(0, int(offset))
+    length = max(1024, min(int(length), CHUNK_MAX))
+    with open(src, "rb") as f:
+        f.seek(offset)
+        data = f.read(length)
+    end = offset + len(data)
+    return json.dumps({
+        "name": name, "size": size, "sha256": sha256_of(src),
+        "offset": offset, "next_offset": end if end < size else None,
+        "done": end >= size, "base64": base64.b64encode(data).decode("ascii"),
+    })
+
+
+class Downloads:
+    """Sert /download/<jeton>/<nom> (derrière le secret), en flux, sans tout charger."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if not path.startswith("/download/"):
+            return await self.app(scope, receive, send)
+        token = path[len("/download/"):].split("/", 1)[0]
+        entry = DOWNLOADS.get(token)
+        if not entry or entry[2] < time.time() or not entry[0].is_file():
+            await send({"type": "http.response.start", "status": 404,
+                        "headers": [(b"content-type", b"text/plain")]})
+            return await send({"type": "http.response.body",
+                               "body": b"Lien inconnu ou expire : redemande download_link."})
+        src, name = entry[0], entry[1]
+        disp = "attachment; filename*=UTF-8''" + urllib.parse.quote(name)
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", b"application/octet-stream"),
+            (b"content-length", str(src.stat().st_size).encode()),
+            (b"content-disposition", disp.encode("latin-1")),
+        ]})
+        if scope.get("method") == "HEAD":
+            return await send({"type": "http.response.body", "body": b""})
+        with open(src, "rb") as f:
+            while True:
+                block = f.read(1 << 20)
+                await send({"type": "http.response.body", "body": block,
+                            "more_body": bool(block)})
+                if not block:
+                    break
 
 
 # --------------------------------------------------------------------------- emploi du temps
@@ -1234,11 +1381,13 @@ def build_app(secret):
         stateless_http=True, json_response=True,
         # Le secret protège déjà l'accès ; le Host est celui de Tailscale Funnel.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
-    return SecretPath(app, secret)
+    global SECRET
+    SECRET = secret
+    return SecretPath(Downloads(app), secret)
 
 
 def main():
-    global ROOT
+    global ROOT, PUBLIC_HOST, LOCAL_PORT
     ap = argparse.ArgumentParser(description="Serveur MCP pour tes cours Moodle.")
     ap.add_argument("--dest", default="~/cours", help="Dossier des cours (défaut ~/cours)")
     ap.add_argument("--port", type=int, default=8765)
@@ -1250,6 +1399,7 @@ def main():
     args = ap.parse_args()
 
     ROOT = Path(args.dest).expanduser().resolve()
+    PUBLIC_HOST, LOCAL_PORT = args.public_host.strip(), args.port
     ROOT.mkdir(parents=True, exist_ok=True)
     secret = get_secret(args.new_secret)
 

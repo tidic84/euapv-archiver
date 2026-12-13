@@ -285,6 +285,12 @@ extraire (les binaires ne sont jamais renvoyés en texte), `extract_archive` ext
 chemin absolu de n'importe quel fichier de cours. Une session Claude Code sur le même PC
 peut ainsi copier les fichiers du TP et lancer son code.
 
+Depuis une autre machine (par l'adresse Tailscale) : `download_link` donne un lien
+temporaire (1 h) vers un fichier, une archive entière ou un seul fichier dedans, à
+récupérer avec `curl`, avec son sha256. Si `curl` est impossible, `read_binary` renvoie le
+contenu en base64 par morceaux, à recoller dans l'ordre. Le lien contient le secret du
+connecteur : ne le partage pas.
+
 Et ta boîte mail de la fac, en lecture seule (rien n'est marqué comme lu) : `list_mails`,
 `search_mails` et `read_mail`. Seulement si Agora garde le mot de passe (chiffré par Windows) :
 en mode « demander à chaque ouverture », Claude n'y a pas accès.
