@@ -2,7 +2,11 @@
 
 Lancer : python3 -m unittest discover tests
 """
+import asyncio
+import base64
+import hashlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -117,6 +121,48 @@ class Archives(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dangereux"):
             tool("extract_archive")("IA/evil.zip")
         self.assertFalse((self.root / "hors.txt").exists())
+
+    def test_read_binary_rebuilds_member(self):
+        out, offset = b"", 0
+        while True:
+            r = json.loads(tool("read_binary")("IA/TP4.zip", "chat.png", offset, 1024))
+            out += base64.b64decode(r["base64"])
+            if r["done"]:
+                break
+            offset = r["next_offset"]
+        self.assertEqual(out, PNG)
+        self.assertEqual(r["sha256"], hashlib.sha256(PNG).hexdigest())
+        # L'archive entière aussi.
+        r = json.loads(tool("read_binary")("IA/TP4.zip", None, 0, 512 * 1024))
+        self.assertTrue(r["done"])
+        self.assertEqual(base64.b64decode(r["base64"]), self.zip.read_bytes())
+
+    def test_download_link_serves_file(self):
+        moodle_mcp.SECRET = "s3cret"
+        with mock.patch.object(moodle_mcp, "PUBLIC_HOST", "pc.exemple.ts.net"):
+            out = tool("download_link")("IA/TP4.zip", "TP4/modele.bin")
+        self.assertIn("https://pc.exemple.ts.net/s3cret/download/", out)
+        self.assertIn(hashlib.sha256(bytes(5000)).hexdigest(), out)
+        url = out.split("https://pc.exemple.ts.net", 1)[1].split()[0]
+        inner = url[len("/s3cret"):]
+
+        async def fallback(scope, receive, send):
+            raise AssertionError("ne doit pas passer au serveur MCP")
+
+        sent = []
+
+        async def send(msg):
+            sent.append(msg)
+
+        app = moodle_mcp.Downloads(fallback)
+        asyncio.run(app({"type": "http", "method": "GET", "path": inner}, None, send))
+        self.assertEqual(sent[0]["status"], 200)
+        body = b"".join(m.get("body", b"") for m in sent[1:])
+        self.assertEqual(body, bytes(5000))
+        # Jeton inconnu : 404.
+        sent.clear()
+        asyncio.run(app({"type": "http", "method": "GET", "path": "/download/faux/x"}, None, send))
+        self.assertEqual(sent[0]["status"], 404)
 
     def test_local_path(self):
         out = tool("local_path")("IA/TP4.zip")
