@@ -87,7 +87,8 @@ jobs:
       - name: Mot de passe des mails relu par le MCP dans le trousseau
         run: |
           pacman -S --noconfirm --needed gnome-keyring dbus
-          dbus-run-session -- sh -c '
+          # gnome-keyring refuse de tourner en root dans le conteneur : compte normal.
+          sudo -u builder dbus-run-session -- sh -c '
             echo -n test | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             printf "%s" "mot de passe é€" | secret-tool store --label test service Agora/mail username etu@exemple.fr
             cd /usr/share/agora/mcp
