@@ -1,0 +1,75 @@
+# Agora (archiveur e-uapv) pour Arch Linux.
+#
+# Dans ce dossier :  makepkg -si
+# Le paquet est construit depuis la branche main du dépôt GitHub. Pour construire un autre
+# dépôt ou une autre version : AGORA_SOURCE='git+file:///chemin/du/clone#branch=ma-branche' makepkg -si
+
+pkgname=agora-uapv
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Agora : tes cours e-uapv archivés par année, ton emploi du temps et tes mails de la fac, avec un serveur MCP pour Claude"
+arch=('x86_64' 'aarch64')
+url="https://github.com/tidic84/euapv-archiver"
+license=('MIT')
+depends=(
+  'gcc-libs' 'glibc' 'fontconfig' 'freetype2' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb'
+  'wayland' 'vulkan-icd-loader' 'alsa-lib' 'zstd' 'xdg-utils'
+  'python'      # serveur MCP
+  'libsecret'   # secret-tool : mot de passe des mails gardé dans le trousseau
+)
+makedepends=('git' 'cargo' 'cmake' 'clang' 'pkgconf')
+optdepends=(
+  'gnome-keyring: trousseau pour garder le mot de passe des mails (ou KWallet, KeePassXC)'
+  'xdg-desktop-portal: fenêtres de choix de fichiers et de dossiers'
+  'tailscale: rendre le serveur MCP joignable par Claude (Tailscale Funnel)'
+)
+provides=('agora')
+conflicts=('agora')
+options=('!lto' '!debug')
+source=("euapv-archiver::${AGORA_SOURCE:-git+https://github.com/tidic84/euapv-archiver.git#branch=main}")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd euapv-archiver
+  local v
+  v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  printf '%s.r%s.g%s' "$v" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd euapv-archiver
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd euapv-archiver
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p archiver-app -p archiver-core
+}
+
+check() {
+  cd euapv-archiver
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release -p archiver-core
+}
+
+package() {
+  cd euapv-archiver
+  install -Dm755 target/release/agora "$pkgdir/usr/bin/agora"
+  install -Dm755 target/release/euapv-cli "$pkgdir/usr/bin/euapv-cli"
+  install -Dm644 packaging/linux/agora.desktop "$pkgdir/usr/share/applications/agora.desktop"
+  install -Dm644 crates/archiver-app/assets/agora.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/agora.png"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+
+  # Serveur MCP (Python) et sa venv : Agora les trouve tout seul (Réglages > Serveur MCP).
+  install -Dm644 moodle_mcp.py moodle_fetch.py requirements.txt -t "$pkgdir/usr/share/agora/mcp/"
+  python -m venv "$pkgdir/usr/lib/agora/venv"
+  "$pkgdir/usr/lib/agora/venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+    --no-compile -r requirements.txt
+  # La venv est créée dans $pkgdir : on remet ses chemins à leur place finale.
+  grep -rlI --null "$pkgdir" "$pkgdir/usr/lib/agora/venv" | xargs -0 -r sed -i "s|$pkgdir||g"
+  find "$pkgdir/usr/lib/agora/venv" -name '__pycache__' -type d -prune -exec rm -rf {} +
+}

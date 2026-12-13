@@ -24,6 +24,8 @@ fn main() {
                 ..Default::default()
             }),
             window_min_size: Some(size(px(860.), px(560.))),
+            // Linux : relie la fenêtre au raccourci agora.desktop (icône, nom dans le dock).
+            app_id: Some("agora".into()),
             ..Default::default()
         };
 
