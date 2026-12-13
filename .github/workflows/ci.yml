@@ -69,6 +69,12 @@ jobs:
         run: |
           pacman -S --noconfirm --needed curl
           export HOME=/tmp/maison && mkdir -p $HOME
+          # Un TP en .zip dans le dossier de cours, pour tester les archives de bout en bout.
+          mkdir -p /tmp/cours/IA && python -c "
+          import zipfile
+          with zipfile.ZipFile('/tmp/cours/IA/TP4.zip', 'w') as z:
+              z.writestr('TP4/qlearning.py', 'Q = {}  # table Q')
+              z.writestr('TP4/poids.bin', bytes(4096))"
           /usr/lib/agora/venv/bin/python -u /usr/share/agora/mcp/moodle_mcp.py \
             --dest /tmp/cours --port 8765 > /tmp/mcp.log 2>&1 &
           for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.5; done
@@ -84,6 +90,26 @@ jobs:
             -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
             -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | tee /tmp/tools.json
           grep -q 'timetable' /tmp/tools.json && grep -q 'list_mails' /tmp/tools.json
+          for t in list_archive read_archive_file extract_archive local_path; do
+            grep -q "\"$t\"" /tmp/tools.json || { echo "outil $t absent"; exit 1; }
+          done
+          call() {
+            curl -sf -X POST "http://127.0.0.1:8765/$SECRET/mcp" \
+              -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+              -d "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"
+            echo
+          }
+          call list_archive '{"path":"IA/TP4.zip"}' | tee /tmp/a.json
+          grep -q 'TP4/poids.bin' /tmp/a.json
+          call read_archive_file '{"path":"IA/TP4.zip","member":"qlearning.py"}' | tee /tmp/b.json
+          grep -q 'table Q' /tmp/b.json
+          call extract_archive '{"path":"IA/TP4.zip"}' | tee /tmp/c.json
+          test -f /tmp/cours/IA/TP4/TP4/poids.bin
+          grep -q '/tmp/cours/IA/TP4/TP4/qlearning.py' /tmp/c.json
+      - name: Tests Python du serveur MCP
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          /usr/lib/agora/venv/bin/python -m unittest discover -v tests
       - name: Mot de passe des mails relu par le MCP dans le trousseau
         run: |
           pacman -S --noconfirm --needed gnome-keyring dbus

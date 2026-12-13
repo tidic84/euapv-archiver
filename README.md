@@ -278,6 +278,13 @@ exclues, du lundi au vendredi) : `timetable` (une semaine, `week` = 0 pour celle
 1 pour la suivante…) et `upcoming_evaluations` (les contrôles, examens et oraux des
 prochains jours), pour planifier les révisions avec Claude.
 
+Les TP en archive .zip (code, données, images, modèles) : `list_archive` montre ce qu'il
+y a dedans, `read_archive_file` lit un fichier texte ou un support rangé dedans sans rien
+extraire (les binaires ne sont jamais renvoyés en texte), `extract_archive` extrait le
+.zip sur ton PC et donne le chemin absolu de chaque fichier, et `local_path` donne le
+chemin absolu de n'importe quel fichier de cours. Une session Claude Code sur le même PC
+peut ainsi copier les fichiers du TP et lancer son code.
+
 Et ta boîte mail de la fac, en lecture seule (rien n'est marqué comme lu) : `list_mails`,
 `search_mails` et `read_mail`. Seulement si Agora garde le mot de passe (chiffré par Windows) :
 en mode « demander à chaque ouverture », Claude n'y a pas accès.
@@ -338,6 +345,9 @@ personnalisé », colle l'URL du point 3 et laisse les champs OAuth vides.
   URL) : `python3 moodle_mcp.py --new-secret ...`, puis remets la nouvelle URL dans Claude.
 - Sans le bon secret, le serveur répond 404.
 - `read_file` ne peut rien lire en dehors du dossier `--dest`.
+- `extract_archive` n'écrit que dans le dossier `--dest` ou dans ton dossier personnel
+  (jamais dans un dossier caché comme `~/.ssh`), refuse les chemins piégés (`../`) et les
+  archives qui gonflent anormalement, et n'écrase jamais un fichier existant.
 - Le serveur écoute sur 127.0.0.1 : seul Funnel l'expose.
 
 ## Garder le serveur lancé (optionnel)
