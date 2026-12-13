@@ -13,6 +13,10 @@ Outils exposés :
   list_files          fichiers déjà téléchargés
   read_file           texte d'un support (PDF, diapos, Word, pages, texte), par morceaux
   search_files        recherche d'un mot dans tous les supports
+  list_archive        contenu d'une archive .zip (noms, tailles, texte ou binaire)
+  read_archive_file   texte d'un fichier rangé dans un .zip, sans tout extraire
+  extract_archive     extrait un .zip sur le disque (pour copier/lancer les fichiers)
+  local_path          chemin absolu d'un fichier sur le PC qui fait tourner le serveur
   timetable           emploi du temps d'une semaine (celui de l'appli, matières masquées exclues)
   upcoming_evaluations  évaluations (contrôles, examens, oraux) des prochains jours
   list_mails / read_mail / search_mails  boîte mail de la fac (si Agora garde le mot de passe)
@@ -60,7 +64,10 @@ for _name in ("pdfminer", "pypdf"):  # avertissements de polices sans intérêt
     logging.getLogger(_name).setLevel(logging.ERROR)
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
-TEXT_EXT = {".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".tex", ".c", ".h",
+LOCAL_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                              idempotentHint=True, openWorldHint=False)
+TEXT_EXT = {".txt", ".md", ".csv", ".tsv", ".json", ".ipynb", ".xml", ".yaml", ".yml",
+            ".tex", ".c", ".h", ".ini", ".cfg", ".toml", ".log", ".dat",
             ".cpp", ".hpp", ".py", ".java", ".js", ".ts", ".sql", ".sh", ".jl", ".php",
             ".rb", ".go", ".rs", ".asm", ".s", ".ml", ".hs", ".r", ".m", ".kt", ".css"}
 DOC_EXT = TEXT_EXT | {".pdf", ".pptx", ".docx", ".odt", ".odp", ".html", ".htm"}
@@ -77,7 +84,14 @@ mcp = MCPServer(
         "continue avec next_offset si besoin. search_files retrouve une notion. "
         "timetable donne l'emploi du temps de la semaine et upcoming_evaluations les "
         "prochaines évaluations, pour planifier les révisions. list_mails, search_mails et "
-        "read_mail lisent la boîte mail de la fac (sans rien marquer comme lu)."),
+        "read_mail lisent la boîte mail de la fac (sans rien marquer comme lu). "
+        "Archives .zip (TP, données, modèles) : list_archive montre leur contenu, "
+        "read_archive_file lit un fichier texte ou un support rangé dedans (code, csv, "
+        "notebook, pdf...) sans rien extraire ; les fichiers binaires (images, modèles, "
+        "données compressées) ne sont jamais renvoyés en texte. Pour s'en servir en local "
+        "(les copier, lancer le code du TP), extract_archive extrait le .zip sur le PC du "
+        "serveur et donne le chemin absolu de chaque fichier ; local_path donne le chemin "
+        "absolu de n'importe quel fichier de cours. Ces chemins ne servent que sur ce PC."),
 )
 
 
@@ -229,8 +243,13 @@ def extract(p):
         return mf.html_to_text(p.read_text(encoding="utf-8", errors="replace"))
     if ext in TEXT_EXT:
         return p.read_text(encoding="utf-8", errors="replace")
+    if ext == ".zip":
+        return ("Archive .zip : son contenu est listé ci-dessous. Lis un fichier avec "
+                "read_archive_file, ou extrais-la avec extract_archive.\n\n"
+                + archive_listing(p))
     raise ValueError(f"Format {ext or '(sans extension)'} non lisible en texte. "
-                     f"Formats lus : {', '.join(sorted(DOC_EXT))}")
+                     f"Formats lus : {', '.join(sorted(DOC_EXT))}. "
+                     "local_path donne son chemin sur le PC pour l'ouvrir autrement.")
 
 
 def cached_text(p):
@@ -341,7 +360,8 @@ def list_files(course: str | None = None) -> str:
     rows = [f"{rel}\t{p.stat().st_size // 1024} Ko" for p, rel in iter_files(course)]
     if not rows:
         return "Aucun fichier. Lance sync_courses d'abord."
-    return f"{len(rows)} fichier(s) :\n" + "\n".join(rows)
+    return (f"{len(rows)} fichier(s), dans {ROOT} sur le PC du serveur :\n"
+            + "\n".join(rows))
 
 
 @mcp.tool(annotations=READ)
@@ -396,6 +416,282 @@ def search_files(query: str, course: str | None = None, max_results: int = 20) -
         return f"Aucun résultat pour « {query} »." + \
             (f" ({skipped} fichier(s) illisible(s))" if skipped else "")
     return "\n\n".join(hits)
+
+
+# --------------------------------------------------------------------------- archives .zip
+#
+# Les TP arrivent souvent en .zip (code, données, images, modèles). On peut en voir le
+# contenu et lire un fichier texte sans rien extraire ; pour s'en servir en local, on
+# extrait l'archive sur le disque et on donne les chemins absolus. Rien de binaire
+# n'est jamais renvoyé en texte.
+
+ZIP_MAX_ENTRIES = 20000
+ZIP_MAX_TOTAL = 4 * 1024 ** 3           # 4 Go une fois extraite
+ZIP_MAX_RATIO = 200                     # au-delà : bombe de décompression probable
+ZIP_MAX_DOC = 100 * 1024 ** 2           # 100 Mo pour un support lu dans l'archive
+ZIP_MAX_TEXT = 20 * 1024 ** 2           # 20 Mo pour un fichier texte lu dans l'archive
+
+
+def _human(n):
+    for unit in ("o", "Ko", "Mo", "Go"):
+        if n < 1024 or unit == "Go":
+            return f"{n:.0f} {unit}" if unit == "o" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def safe_any(rel):
+    """Fichier ou dossier relatif au dossier de cours, sans possibilité d'en sortir."""
+    p = (ROOT / rel).resolve()
+    if p != ROOT and ROOT not in p.parents:
+        raise ValueError("Chemin en dehors du dossier de cours.")
+    if not p.exists():
+        raise FileNotFoundError(f"Introuvable : {rel}. Vois list_files.")
+    return p
+
+
+def open_zip(path):
+    p = safe_path(path)
+    if not zipfile.is_zipfile(p):
+        raise ValueError(f"{path} n'est pas une archive .zip lisible.")
+    return p, zipfile.ZipFile(p)
+
+
+def _is_dir(info):
+    return info.is_dir() or info.filename.endswith("/")
+
+
+def _skip_member(name):
+    """Fichiers parasites des archives faites sur Mac."""
+    return name.startswith("__MACOSX/") or name.rsplit("/", 1)[-1] in (".DS_Store", "Thumbs.db")
+
+
+def _looks_text(sample):
+    if b"\x00" in sample:
+        return False
+    try:
+        sample.decode("utf-8")
+        return True
+    except UnicodeDecodeError as e:
+        # Un caractère coupé en fin d'échantillon n'est pas une erreur.
+        if e.start >= len(sample) - 3:
+            return True
+    try:
+        sample.decode("cp1252")
+        return not re.search(rb"[\x01-\x08\x0e-\x1f]", sample)
+    except UnicodeDecodeError:
+        return False
+
+
+def member_kind(z, info):
+    """'texte', 'support' (pdf, docx…) ou 'binaire'."""
+    ext = Path(info.filename).suffix.lower()
+    if ext in TEXT_EXT:
+        return "texte"
+    if ext in DOC_EXT:
+        return "support"
+    if ext in (".zip",):
+        return "archive"
+    if info.file_size == 0:
+        return "texte"
+    with z.open(info) as f:
+        return "texte" if _looks_text(f.read(8192)) else "binaire"
+
+
+def archive_listing(p, max_rows=400):
+    with zipfile.ZipFile(p) as z:
+        infos = [i for i in z.infolist() if not _is_dir(i) and not _skip_member(i.filename)]
+        total = sum(i.file_size for i in infos)
+        rows = []
+        for i in infos[:max_rows]:
+            try:
+                kind = member_kind(z, i)
+            except Exception:
+                kind = "illisible"
+            rows.append(f"{i.filename}\t{_human(i.file_size)}\t{kind}")
+    head = f"{len(infos)} fichier(s), {_human(total)} une fois extraits"
+    more = f"\n… et {len(infos) - max_rows} autre(s)" if len(infos) > max_rows else ""
+    return head + " :\nchemin dans l'archive\ttaille\ttype\n" + "\n".join(rows) + more
+
+
+def find_member(z, member):
+    infos = [i for i in z.infolist() if not _is_dir(i)]
+    want = member.strip().lstrip("/").replace("\\", "/")
+    for i in infos:
+        if i.filename == want:
+            return i
+    low = want.lower()
+    cands = [i for i in infos if i.filename.lower() == low
+             or i.filename.lower().endswith("/" + low)]
+    if len(cands) == 1:
+        return cands[0]
+    if len(cands) > 1:
+        raise ValueError(f"Plusieurs fichiers correspondent à « {member} » : "
+                         + ", ".join(c.filename for c in cands[:10]) + ". Donne le chemin complet.")
+    raise FileNotFoundError(f"« {member} » n'est pas dans l'archive. Vois list_archive.")
+
+
+def _check_bomb(infos):
+    if len(infos) > ZIP_MAX_ENTRIES:
+        raise ValueError(f"Archive trop grosse ({len(infos)} fichiers).")
+    total = sum(i.file_size for i in infos)
+    if total > ZIP_MAX_TOTAL:
+        raise ValueError(f"Archive trop grosse une fois extraite ({_human(total)}).")
+    for i in infos:
+        if i.file_size > 10 * 1024 ** 2 and i.file_size > ZIP_MAX_RATIO * max(i.compress_size, 1):
+            raise ValueError(f"{i.filename} gonfle de façon anormale à l'extraction : refusé.")
+    return total
+
+
+def member_text(zpath, z, info):
+    kind = member_kind(z, info)
+    if kind == "binaire" or kind == "archive":
+        raise ValueError(
+            f"{info.filename} est un fichier {'zip' if kind == 'archive' else 'binaire'} "
+            f"({_human(info.file_size)}) : il n'est pas renvoyé en texte. "
+            "Extrais l'archive avec extract_archive pour t'en servir sur le PC.")
+    _check_bomb([info])
+    if kind == "texte":
+        if info.file_size > ZIP_MAX_TEXT:
+            raise ValueError(f"{info.filename} fait {_human(info.file_size)} : trop gros pour "
+                             "être lu ici. Extrais l'archive avec extract_archive.")
+        data = z.read(info)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("cp1252", errors="replace")
+    # Support (pdf, docx, pptx…) : extrait à part dans le cache, puis lu comme les autres.
+    if info.file_size > ZIP_MAX_DOC:
+        raise ValueError(f"{info.filename} fait {_human(info.file_size)} : trop gros pour être "
+                         "lu ici. Extrais l'archive avec extract_archive.")
+    st = zpath.stat()
+    key = hashlib.sha1(f"{zpath}|{st.st_mtime_ns}|{info.filename}".encode()).hexdigest()
+    out = ROOT / ".moodle-fetch-text" / "zip" / key / Path(info.filename).name
+    if not out.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".part")
+        with z.open(info) as src, open(tmp, "wb") as dst:
+            for block in iter(lambda: src.read(1 << 20), b""):
+                dst.write(block)
+        tmp.replace(out)
+    return cached_text(out)
+
+
+def _extract_dest(zpath, dest):
+    """Dossier d'extraction : à côté de l'archive par défaut, sinon dans le dossier de
+    cours ou dans le dossier personnel (jamais dans un dossier caché)."""
+    if not dest:
+        return zpath.with_suffix("")
+    raw = Path(dest).expanduser()
+    target = (raw if raw.is_absolute() else ROOT / raw).resolve()
+    home = Path.home().resolve()
+    allowed = [ROOT, home]
+    base = next((b for b in allowed if target == b or b in target.parents), None)
+    if base is None:
+        raise ValueError(f"Dossier refusé : {target}. Choisis un dossier dans {ROOT} "
+                         f"ou dans {home}.")
+    if target == base:
+        raise ValueError("Donne un sous-dossier, pas la racine elle-même.")
+    if any(part.startswith(".") for part in target.relative_to(base).parts):
+        raise ValueError("Pas d'extraction dans un dossier caché (nom qui commence par un point).")
+    return target
+
+
+@mcp.tool(annotations=READ)
+def list_archive(path: str) -> str:
+    """Contenu d'une archive .zip téléchargée : chemin de chaque fichier, taille, et
+    type (texte, support lisible, binaire). Rien n'est extrait.
+
+    path : chemin de l'archive donné par list_files.
+    """
+    zpath, z = open_zip(path)
+    z.close()
+    return f"{path}\n" + archive_listing(zpath)
+
+
+@mcp.tool(annotations=READ)
+def read_archive_file(path: str, member: str, offset: int = 0, max_chars: int = 20000) -> str:
+    """Texte d'un fichier rangé dans une archive .zip, sans l'extraire : code, csv,
+    notebook, txt… et aussi pdf, pptx, docx. Les binaires (images, modèles, données
+    compressées) sont refusés : utilise extract_archive pour eux.
+
+    path : l'archive (chemin de list_files). member : chemin dans l'archive (vois
+    list_archive), ou juste le nom du fichier s'il est unique. Texte par morceaux de
+    max_chars (40000 au plus) : rappelle avec offset=next_offset pour la suite.
+    """
+    zpath, z = open_zip(path)
+    with z:
+        info = find_member(z, member)
+        text = member_text(zpath, z, info)
+    max_chars = max(1000, min(int(max_chars), 40000))
+    offset = max(0, int(offset))
+    chunk = text[offset:offset + max_chars]
+    end = offset + len(chunk)
+    tail = (f"\n\n[suite : next_offset={end}, total={len(text)} caractères]"
+            if end < len(text) else "\n\n[fin du fichier]")
+    return f"[{info.filename}]\n" + chunk + tail
+
+
+@mcp.tool(annotations=LOCAL_WRITE)
+def extract_archive(path: str, dest: str | None = None) -> str:
+    """Extrait une archive .zip sur le PC du serveur et donne le chemin absolu de chaque
+    fichier, pour les copier ou lancer le code du TP en local. Ne remplace jamais un
+    fichier qui existe déjà (il est gardé tel quel et signalé).
+
+    path : l'archive (chemin de list_files).
+    dest : dossier où extraire. Par défaut, un dossier du même nom à côté de l'archive
+    (ses fichiers apparaissent alors dans list_files). Sinon un chemin relatif au dossier
+    de cours, ou un chemin absolu dans le dossier personnel (pas de dossier caché).
+    """
+    zpath, z = open_zip(path)
+    with z:
+        infos = [i for i in z.infolist() if not _skip_member(i.filename)]
+        files = [i for i in infos if not _is_dir(i)]
+        total = _check_bomb(files)
+        target = _extract_dest(zpath, dest)
+        written, kept = [], []
+        for i in files:
+            out = (target / i.filename).resolve()
+            if target not in out.parents:  # « ../ » ou chemin absolu dans l'archive
+                raise ValueError(f"Chemin dangereux dans l'archive : {i.filename}. Rien de plus "
+                                 "n'est extrait.")
+            if out.exists():
+                kept.append(out)
+                continue
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_name(out.name + ".part")
+            with z.open(i) as src, open(tmp, "wb") as dst:
+                for block in iter(lambda: src.read(1 << 20), b""):
+                    dst.write(block)
+            tmp.replace(out)
+            written.append(out)
+    lines = [f"Archive extraite dans {target} ({len(written)} fichier(s) écrits, "
+             f"{_human(total)} au total) :"]
+    lines += [f"{o}\t{_human(o.stat().st_size)}" for o in written[:400]]
+    if len(written) > 400:
+        lines.append(f"… et {len(written) - 400} autre(s)")
+    if kept:
+        lines.append(f"\nDéjà présents, gardés tels quels ({len(kept)}) :")
+        lines += [str(o) for o in kept[:100]]
+    lines.append("\nCes chemins sont ceux du PC qui fait tourner le serveur Agora.")
+    return "\n".join(lines)
+
+
+@mcp.tool(annotations=READ)
+def local_path(path: str = "") -> str:
+    """Chemin absolu d'un fichier ou dossier de cours sur le PC qui fait tourner le
+    serveur, pour qu'une session locale puisse le copier ou l'ouvrir. Sans path : le
+    dossier de cours lui-même.
+
+    path : chemin donné par list_files (fichier ou dossier).
+    """
+    p = safe_any(path) if path else ROOT
+    if p.is_dir():
+        n = sum(1 for f in p.rglob("*") if f.is_file())
+        return f"{p}\t(dossier, {n} fichier(s))"
+    info = f"{p}\t{_human(p.stat().st_size)}"
+    if p.suffix.lower() == ".zip":
+        info += "\t(archive : vois list_archive ou extract_archive)"
+    return info
 
 
 # --------------------------------------------------------------------------- emploi du temps
