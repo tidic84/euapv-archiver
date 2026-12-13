@@ -115,11 +115,17 @@ mod linux {
         let out = Command::new("secret-tool")
             .args(["search", "--unlock", "service", service])
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
             .ok()?;
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
+        // Selon la version de libsecret, les attributs sortent sur stdout ou sur stderr.
+        [&out.stdout, &out.stderr]
+            .iter()
+            .flat_map(|o| {
+                String::from_utf8_lossy(o)
+                    .lines()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
             .find_map(|l| l.trim().strip_prefix("attribute.username = ").map(str::to_string))
     }
 
