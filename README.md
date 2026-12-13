@@ -72,6 +72,40 @@ cargo run --release -p archiver-app        # l'appli
 La première compilation est longue (GPUI est gros), les suivantes sont rapides.
 L'exécutable est ensuite dans `target/release/agora` (`agora.exe` sous Windows).
 
+### Arch Linux : paquet tout prêt
+
+Le dossier `packaging/arch` contient un `PKGBUILD` : il compile Agora, ajoute le raccourci et
+l'icône au menu des applis, et installe le serveur MCP avec sa venv Python.
+
+```bash
+sudo pacman -S --needed base-devel git
+git clone https://github.com/tidic84/euapv-archiver
+cd euapv-archiver/packaging/arch
+makepkg -si
+```
+
+Pour mettre à jour : `git pull` puis `makepkg -si` dans le même dossier. Après une mise à jour
+de Python par pacman (3.13 → 3.14 par exemple), refais `makepkg -si` : la venv du serveur MCP
+est liée à la version de Python.
+
+Sous Linux, le mot de passe des mails est gardé dans le trousseau du bureau (Secret Service :
+GNOME Keyring, KWallet ou KeePassXC), par `secret-tool` (paquet `libsecret`). Le serveur MCP
+installé par le paquet est trouvé tout seul : dans Réglages › Serveur MCP, laisse « Dossier du
+serveur » vide.
+
+### Tailscale sous Linux
+
+```bash
+sudo pacman -S tailscale
+sudo systemctl enable --now tailscaled
+sudo tailscale up
+sudo tailscale set --operator=$USER   # une fois : Agora peut alors activer Funnel sans sudo
+```
+
+Ensuite, dans Agora : Réglages › Serveur MCP › Paramètres, « Détecter » remplit l'adresse
+Tailscale et « Activer Funnel » ouvre le serveur à Claude (la première fois, Tailscale peut
+demander d'autoriser Funnel sur ton tailnet). Ces deux boutons marchent aussi sous Windows.
+
 ## Première utilisation
 
 1. Onglet **Synchroniser** : colle l'adresse de ton Moodle (le début de l'adresse,

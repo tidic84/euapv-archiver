@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Agora
+GenericName=Cours de l'UAPV
+Comment=Tes cours e-uapv, ton emploi du temps et tes mails de la fac
+Exec=agora
+Icon=agora
+Terminal=false
+Categories=Education;Office;
+Keywords=moodle;e-uapv;cours;emploi du temps;mails;uapv;
+StartupWMClass=agora
+StartupNotify=true

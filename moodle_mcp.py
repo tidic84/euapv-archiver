@@ -86,8 +86,13 @@ mcp = MCPServer(
 def moodle():
     cfg = mf.load_config()
     if not cfg.get("url") or not cfg.get("token"):
-        raise RuntimeError("Pas connecté à Moodle : lance `python3 moodle_fetch.py login` "
-                           "sur le PC qui fait tourner le serveur.")
+        # Sinon, le compte Moodle connecté dans Agora (même PC).
+        agora = app_config()
+        if agora.get("moodle_url") and agora.get("token"):
+            cfg = {"url": agora["moodle_url"], "token": agora["token"]}
+    if not cfg.get("url") or not cfg.get("token"):
+        raise RuntimeError("Pas connecté à Moodle : connecte-toi dans Agora (ou lance "
+                           "`python3 moodle_fetch.py login`) sur le PC qui fait tourner le serveur.")
     return mf.Moodle(cfg["url"], cfg["token"])
 
 
@@ -696,12 +701,32 @@ def upcoming_evaluations(days: int = 30) -> str:
 #
 # La boîte Partage de la fac, en lecture seule (rien n'est marqué comme lu), avec le compte
 # configuré dans Agora. Seulement si Agora garde le mot de passe : il est alors chiffré dans le
-# Gestionnaire d'identification de Windows (cible « Agora/mail »), relu ici.
+# Gestionnaire d'identification de Windows (cible « Agora/mail ») ou, sous Linux, dans le
+# trousseau du bureau (Secret Service, service « Agora/mail »), relu ici.
 
 MAIL_TARGET = "Agora/mail"
 
 
+def _stored_mail_password_linux(user, service):
+    """Le trousseau Secret Service, par secret-tool (libsecret), comme Agora."""
+    import shutil
+    import subprocess
+
+    if not shutil.which("secret-tool"):
+        return None
+    try:
+        out = subprocess.run(["secret-tool", "lookup", "service", service, "username", user],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0 or not out.stdout:
+        return None
+    return out.stdout.decode("utf-8")
+
+
 def _stored_mail_password(user, target=MAIL_TARGET):
+    if sys.platform.startswith("linux"):
+        return _stored_mail_password_linux(user, target)
     if sys.platform != "win32":
         return None
     import ctypes
@@ -742,8 +767,8 @@ def _mailbox():
         raise RuntimeError("Messagerie non configurée : connecte-toi dans Agora (page Mails).")
     if not cfg.get("remember"):
         raise RuntimeError("Dans Agora, le mot de passe de la messagerie est demandé à chaque "
-                           "ouverture : Claude ne peut pas lire les mails. Choisis « Le garder "
-                           "(chiffré par Windows) » dans Agora pour l'autoriser.")
+                           "ouverture : Claude ne peut pas lire les mails. Choisis « Le garder » "
+                           "dans Agora pour l'autoriser.")
     password = _stored_mail_password(user)
     if not password:
         raise RuntimeError("Mot de passe de la messagerie introuvable : reconnecte-toi dans "

@@ -20,6 +20,16 @@ use crate::error::{Error, Result};
 pub const DEFAULT_PORT: u16 = 8765;
 pub const SCRIPT: &str = "moodle_mcp.py";
 
+/// Où le paquet Linux (Arch : `packaging/arch/PKGBUILD`) installe le serveur et sa venv.
+pub const PACKAGED_DIR: &str = "/usr/share/agora/mcp";
+pub const PACKAGED_PYTHON: &str = "/usr/lib/agora/venv/bin/python";
+
+/// Le serveur installé avec l'appli (paquet Linux), s'il y en a un.
+pub fn packaged_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(PACKAGED_DIR);
+    (cfg!(unix) && dir.join(SCRIPT).is_file()).then_some(dir)
+}
+
 fn default_port() -> u16 {
     DEFAULT_PORT
 }
@@ -27,7 +37,8 @@ fn default_port() -> u16 {
 /// Réglages du serveur MCP, gardés dans la config de l'appli.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpSettings {
-    /// Dossier qui contient `moodle_mcp.py` (un clone du dépôt, avec sa venv).
+    /// Dossier qui contient `moodle_mcp.py` (un clone du dépôt, avec sa venv). Vide : celui
+    /// installé avec l'appli (paquet Linux).
     #[serde(default)]
     pub server_dir: PathBuf,
     /// Python à utiliser. Vide : celui de la venv du dossier (`.venv`), sinon `python`.
@@ -60,18 +71,32 @@ impl Default for McpSettings {
 }
 
 impl McpSettings {
+    /// Le dossier du serveur : celui choisi, sinon celui installé avec l'appli.
+    pub fn dir(&self) -> PathBuf {
+        if self.server_dir.as_os_str().is_empty() {
+            packaged_dir().unwrap_or_default()
+        } else {
+            self.server_dir.clone()
+        }
+    }
+
     /// Le Python qui lancera le serveur.
     pub fn python_path(&self) -> PathBuf {
         if !self.python.trim().is_empty() {
             return PathBuf::from(self.python.trim());
         }
+        let dir = self.dir();
         let venv = if cfg!(windows) {
-            self.server_dir.join(".venv").join("Scripts").join("python.exe")
+            dir.join(".venv").join("Scripts").join("python.exe")
         } else {
-            self.server_dir.join(".venv").join("bin").join("python")
+            dir.join(".venv").join("bin").join("python")
         };
+        let packaged = PathBuf::from(PACKAGED_PYTHON);
         if venv.is_file() {
             venv
+        } else if cfg!(unix) && dir == Path::new(PACKAGED_DIR) && packaged.is_file() {
+            // Le serveur du paquet Linux, avec la venv installée par le paquet.
+            packaged
         } else if cfg!(windows) {
             PathBuf::from("python")
         } else {
@@ -80,7 +105,7 @@ impl McpSettings {
     }
 
     pub fn script(&self) -> PathBuf {
-        self.server_dir.join(SCRIPT)
+        self.dir().join(SCRIPT)
     }
 }
 
@@ -126,12 +151,12 @@ pub fn start(s: &McpSettings) -> Result<()> {
         return Err(Error::Mcp(format!(
             "{} introuvable dans {} (choisis le dossier du dépôt euapv-archiver)",
             SCRIPT,
-            s.server_dir.display()
+            s.dir().display()
         )));
     }
     let log = fs::File::create(log_path())?;
     let mut cmd = Command::new(s.python_path());
-    cmd.current_dir(&s.server_dir)
+    cmd.current_dir(s.dir())
         .arg("-u")
         .arg(SCRIPT)
         .arg("--dest")

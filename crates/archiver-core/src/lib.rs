@@ -21,6 +21,7 @@ pub mod mail;
 pub mod mcp_server;
 pub mod moodle;
 pub mod sync;
+pub mod tailscale;
 pub mod timetable;
 pub mod transfer;
 pub mod updates;

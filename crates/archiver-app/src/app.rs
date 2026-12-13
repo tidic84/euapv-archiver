@@ -12,6 +12,7 @@ use archiver_core::mail::{self, creds, Account, Folder, MailMessage, MailSetting
 use archiver_core::mcp_server::{self, McpSettings};
 use archiver_core::moodle::{auth, Client, Course};
 use archiver_core::sync::{sync_courses, Progress, SyncReport};
+use archiver_core::tailscale;
 use archiver_core::timetable::{self, Event, Feed};
 use archiver_core::transfer::{self, Scope};
 use archiver_core::updates::{check_courses, sync_news, CheckReport, CourseState};
@@ -113,7 +114,7 @@ pub struct ArchiverApp {
     mcp_host_input: Entity<InputState>,
 
     // Messagerie
-    /// Mot de passe de la messagerie (gardé par Windows ou tapé à l'ouverture), en mémoire.
+    /// Mot de passe de la messagerie (gardé par le système ou tapé à l'ouverture), en mémoire.
     mail_password: Option<String>,
     mail_folders: Vec<Folder>,
     mail_folder: String,
@@ -123,7 +124,7 @@ pub struct ArchiverApp {
     mail_error: Option<String>,
     mail_unseen: u32,
     mail_checked: i64,
-    /// Choix du formulaire de connexion : garder le mot de passe (chiffré par Windows).
+    /// Choix du formulaire de connexion : garder le mot de passe (chiffré par le système).
     mail_remember: bool,
     mail_user_input: Entity<InputState>,
     mail_pass_input: Entity<InputState>,
@@ -160,7 +161,11 @@ impl ArchiverApp {
             window,
             cx,
             mcp.server_dir.display().to_string(),
-            "Dossier du dépôt euapv-archiver (avec moodle_mcp.py)",
+            if mcp_server::packaged_dir().is_some() {
+                "Vide : le serveur installé avec Agora"
+            } else {
+                "Dossier du dépôt euapv-archiver (avec moodle_mcp.py)"
+            },
         );
         let mcp_python_input = mcp_input(window, cx, mcp.python.clone(), "Vide : la venv du dossier (.venv)");
         let mcp_dest_input = mcp_input(window, cx, mcp.dest.display().to_string(), "Dossier des cours");
@@ -172,7 +177,7 @@ impl ArchiverApp {
                 .default_value(config.mail.as_ref().map(|m| m.user.clone()).unwrap_or_default())
         });
         let mail_pass_input = cx.new(|cx| InputState::new(window, cx).placeholder("Mot de passe ENT").masked(true));
-        // Mot de passe gardé par Windows : la messagerie est prête dès le lancement.
+        // Mot de passe gardé par le système : la messagerie est prête dès le lancement.
         let mail_password = config
             .mail
             .as_ref()
@@ -943,7 +948,7 @@ impl ArchiverApp {
         );
     }
 
-    /// Oublie la messagerie : mot de passe effacé de Windows et de la mémoire.
+    /// Oublie la messagerie : mot de passe effacé du système et de la mémoire.
     fn mail_logout(&mut self) {
         creds::delete();
         self.config.mail = None;
@@ -975,7 +980,8 @@ impl ArchiverApp {
             }
         };
         let server_dir = PathBuf::from(Self::input_text(&self.mcp_dir_input, cx));
-        if server_dir.as_os_str().is_empty() {
+        // Vide : le serveur installé avec Agora (paquet Linux), s'il y en a un.
+        if server_dir.as_os_str().is_empty() && mcp_server::packaged_dir().is_none() {
             self.mcp_edit = true;
             self.notify_err("Indique le dossier du serveur MCP (celui qui contient moodle_mcp.py).");
             return None;
@@ -1037,6 +1043,26 @@ impl ArchiverApp {
                         this.mcp_port()
                     )),
                     Ok(false) => this.notify_err("Le serveur MCP ne répond pas : regarde son journal."),
+                    Err(e) => this.notify_err(e.to_string()),
+                }
+            },
+        );
+    }
+
+    /// Active Tailscale Funnel vers le port du serveur (les réglages sont enregistrés avant).
+    fn mcp_funnel(&mut self, cx: &mut Context<Self>) {
+        let Some(settings) = self.mcp_save(cx) else { return };
+        self.mcp_busy = true;
+        self.run_bg(
+            cx,
+            move || tailscale::enable_funnel(settings.port),
+            |this, result, _cx| {
+                this.mcp_busy = false;
+                match result {
+                    Ok(_) => this.notify_ok(
+                        "Tailscale Funnel actif : le serveur est joignable à l'adresse Tailscale (il le reste \
+                         après un redémarrage).",
+                    ),
                     Err(e) => this.notify_err(e.to_string()),
                 }
             },
@@ -2801,10 +2827,15 @@ impl ArchiverApp {
     }
 
     /// Connexion à la messagerie : identifiant et mot de passe ENT, et ce qu'on fait du mot de
-    /// passe (gardé chiffré par Windows, ou redemandé à chaque ouverture).
+    /// passe (gardé chiffré par le système, ou redemandé à chaque ouverture).
     fn render_mail_login(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
         let locked = self.config.mail.is_some();
         let remember = self.mail_remember && creds::supported();
+        let remember_label: &'static str = if cfg!(windows) {
+            "Le garder (chiffré par Windows)"
+        } else {
+            "Le garder (dans le trousseau)"
+        };
         let mode = |id: &'static str, label: &'static str, on: bool, selected: bool| {
             Button::new(id)
                 .label(label)
@@ -2824,7 +2855,11 @@ impl ArchiverApp {
                 ui::card(p)
                     .child(ui::card_header(
                         p,
-                        if locked { "Déverrouiller ta messagerie" } else { "Messagerie de la fac" },
+                        if locked {
+                            "Déverrouiller ta messagerie"
+                        } else {
+                            "Messagerie de la fac"
+                        },
                         "Ta boîte Partage de l'université : ton adresse mail de la fac et ton mot de passe ENT. \
                          Agora ne fait que lire : ouvrir un mail le marque comme lu.",
                     ))
@@ -2842,38 +2877,56 @@ impl ArchiverApp {
                             .child(ui::label(p, "Mot de passe ENT"))
                             .child(Input::new(&self.mail_pass_input)),
                     )
-                    .when(!locked, |d| d.child(
-                        v_flex()
-                            .gap_1p5()
-                            .child(ui::label(p, "Le mot de passe"))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(mode("mail-remember", "Le garder (chiffré par Windows)", true, remember))
-                                    .child(mode("mail-session", "Le demander à chaque ouverture", false, !remember)),
-                            )
-                            .child(
-                                ui::muted(
-                                    p,
-                                    if remember {
-                                        "Gardé chiffré dans le Gestionnaire d'identification de Windows, jamais dans un \
-                                         fichier. Les nouveaux mails sont signalés dès le lancement, et Claude peut les \
-                                         lire par le serveur MCP."
-                                    } else {
-                                        "Gardé en mémoire tant qu'Agora est ouvert, puis oublié : à retaper à la \
-                                         prochaine ouverture. Pas d'accès par Claude (MCP)."
-                                    },
+                    .when(!locked, |d| {
+                        d.child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(ui::label(p, "Le mot de passe"))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(mode("mail-remember", remember_label, true, remember))
+                                        .child(mode(
+                                            "mail-session",
+                                            "Le demander à chaque ouverture",
+                                            false,
+                                            !remember,
+                                        )),
                                 )
-                                .text_xs(),
-                            ),
-                    ))
+                                .child(
+                                    ui::muted(
+                                        p,
+                                        if remember {
+                                            format!(
+                                            "Gardé chiffré dans {}, jamais dans un fichier. Les nouveaux mails sont \
+                                             signalés dès le lancement, et Claude peut les lire par le serveur MCP.",
+                                            creds::keeper_long()
+                                        )
+                                        } else if !creds::supported() && cfg!(target_os = "linux") {
+                                            "Gardé en mémoire tant qu'Agora est ouvert, puis oublié. Pour le garder, \
+                                         installe libsecret et un trousseau (gnome-keyring ou KWallet)."
+                                                .to_string()
+                                        } else {
+                                            "Gardé en mémoire tant qu'Agora est ouvert, puis oublié : à retaper à la \
+                                         prochaine ouverture. Pas d'accès par Claude (MCP)."
+                                                .to_string()
+                                        },
+                                    )
+                                    .text_xs(),
+                                ),
+                        )
+                    })
                     .when_some(self.mail_error.clone(), |d, e| d.child(ui::banner(p, e, true)))
                     .child(
                         h_flex()
                             .gap_2()
                             .child(
                                 Button::new("mail-login")
-                                    .label(if self.mail_loading { "Connexion…" } else { "Se connecter" })
+                                    .label(if self.mail_loading {
+                                        "Connexion…"
+                                    } else {
+                                        "Se connecter"
+                                    })
                                     .primary()
                                     .loading(self.mail_loading)
                                     .disabled(self.mail_loading)
@@ -2944,8 +2997,8 @@ impl ArchiverApp {
             .child(ui::card_header(
                 p,
                 "Serveur MCP (Claude)",
-                "Le connecteur qui donne à Claude tes cours et ton emploi du temps. Il tourne sur ce PC \
-                 (Tailscale Funnel le rend joignable) et continue si tu fermes l'appli.",
+                "Le connecteur qui donne à Claude tes cours, ton emploi du temps et tes mails. Il tourne sur \
+                 ce PC (Tailscale Funnel le rend joignable, voir Paramètres) et continue si tu fermes l'appli.",
             ))
             .child(
                 h_flex()
@@ -3070,8 +3123,41 @@ impl ArchiverApp {
                         .child(
                             h_flex()
                                 .gap_3()
+                                .items_end()
                                 .child(div().w(px(120.)).child(field("Port", &self.mcp_port_input)))
-                                .child(div().flex_1().child(field("Adresse Tailscale", &self.mcp_host_input))),
+                                .child(div().flex_1().child(field("Adresse Tailscale", &self.mcp_host_input)))
+                                .child(
+                                    Button::new("mcp-ts-detect")
+                                        .label("Détecter")
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("Lit le nom de ce PC sur ton réseau Tailscale.")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            match tailscale::dns_name() {
+                                                Ok(name) => {
+                                                    this.mcp_host_input
+                                                        .update(cx, |s, cx| s.set_value(name.clone(), window, cx));
+                                                    this.notify_ok(format!("Adresse Tailscale : {name}"));
+                                                }
+                                                Err(e) => this.notify_err(e.to_string()),
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mcp-ts-funnel")
+                                        .label("Activer Funnel")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(self.mcp_busy)
+                                        .tooltip(
+                                            "Rend le serveur joignable par Claude depuis Internet (tailscale funnel).",
+                                        )
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.mcp_funnel(cx);
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .child(
                             h_flex().gap_2().child(
