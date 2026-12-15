@@ -405,7 +405,7 @@ def search_files(query: str, course: str | None = None, max_results: int = 20) -
     hits, skipped = [], 0
     saved = _saved_index()  # .txt écrits par save_pdf_text : le PDF est déjà cherché
     for p, rel in iter_files(course):
-        if p.suffix.lower() not in DOC_EXT or rel in saved:
+        if p.suffix.lower() not in DOC_EXT or (rel in saved and _is_our_txt(p, rel, saved)):
             continue
         try:
             text = cached_text(p)
@@ -532,18 +532,31 @@ def pdf_text(path, member=None, pages=None, page_numbers=True):
 
 
 def _saved_index():
+    """{chemin relatif: sha256 du contenu écrit} pour les .txt écrits par save_pdf_text."""
     f = ROOT / SAVED_TXT_INDEX
     try:
-        return set(json.loads(f.read_text(encoding="utf-8")))
+        data = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set()
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
-def _remember_saved(rel):
-    idx = _saved_index() | {rel}
+def _remember_saved(rel, digest):
+    idx = _saved_index()
+    idx[rel] = digest
     f = ROOT / SAVED_TXT_INDEX
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(sorted(idx), ensure_ascii=False), encoding="utf-8")
+    f.write_text(json.dumps(idx, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+
+
+def _is_our_txt(out, rel, idx=None):
+    """Vrai seulement si le fichier est encore exactement celui écrit par save_pdf_text
+    (pas un fichier mis à la même place ensuite, par Moodle ou à la main)."""
+    idx = _saved_index() if idx is None else idx
+    want = idx.get(rel)
+    if not want or not out.is_file():
+        return False
+    return hashlib.sha256(out.read_bytes()).hexdigest() == want
 
 
 @mcp.tool(annotations=READ)
@@ -588,13 +601,14 @@ def save_pdf_text(path: str, member: str | None = None, pages: str | None = None
         base += f" (pages {_ranges(wanted).replace(', ', ',')})"
     out = folder / (base + ".txt")
     rel = out.relative_to(ROOT).as_posix()
-    if out.exists() and rel not in _saved_index():
-        raise ValueError(f"{rel} existe déjà et n'a pas été écrit par cet outil : "
-                         "rien n'est remplacé.")
+    if out.exists() and not _is_our_txt(out, rel):
+        raise ValueError(f"{rel} existe déjà et n'a pas été écrit par cet outil (ou a "
+                         "changé depuis) : rien n'est remplacé.")
+    data = (body + "\n").encode("utf-8")
     tmp = out.with_name(out.name + ".part")
-    tmp.write_text(body + "\n", encoding="utf-8")
+    tmp.write_bytes(data)
     tmp.replace(out)
-    _remember_saved(rel)
+    _remember_saved(rel, hashlib.sha256(data).hexdigest())
     return (f"Texte écrit ({len(body)} caractères ; {info}).\n"
             f"Fichier : {rel}\nChemin sur le PC du serveur : {out}\n"
             "download_link donne un lien pour le récupérer ailleurs.")

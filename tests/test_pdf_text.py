@@ -129,6 +129,16 @@ class PdfText(unittest.TestCase):
             tool("save_pdf_text")("SE/cours.pdf")
         self.assertEqual(foreign.read_text(), "mes notes à moi")
 
+    def test_save_never_replaces_file_put_back_later(self):
+        tool("save_pdf_text")("SE/cours.pdf")
+        txt = self.root / "SE" / "cours.pdf.txt"
+        txt.unlink()
+        txt.write_text("un fichier arrivé ensuite au même endroit")
+        with self.assertRaises(ValueError):
+            tool("save_pdf_text")("SE/cours.pdf")
+        self.assertEqual(txt.read_text(), "un fichier arrivé ensuite au même endroit")
+        self.assertIn("cours.pdf.txt", tool("search_files")("ensuite"))
+
 
 if __name__ == "__main__":
     unittest.main()
