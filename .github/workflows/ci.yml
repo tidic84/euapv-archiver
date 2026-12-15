@@ -119,7 +119,7 @@ jobs:
           call read_binary '{"path":"IA/TP4.zip","member":"poids.bin"}' | grep -q 'next_offset'
           # PDF -> texte brut : une page choisie, puis le .txt écrit à côté du PDF.
           call pdf_to_text '{"path":"IA/cours.pdf","pages":"2"}' | tee /tmp/e.json
-          grep -q 'Perceptron et poids' /tmp/e.json && ! grep -q 'Q-learning' /tmp/e.json
+          grep -q "page 2\]" /tmp/e.json && grep -q 'Perceptron et poids' /tmp/e.json && ! grep -q 'Q-learning' /tmp/e.json
           call save_pdf_text '{"path":"IA/cours.pdf"}' | tee /tmp/f.json
           grep -q 'Q-learning' /tmp/cours/IA/cours.pdf.txt
       - name: Tests Python du serveur MCP

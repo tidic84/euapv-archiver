@@ -523,7 +523,7 @@ def pdf_text(path, member=None, pages=None, page_numbers=True):
     else:
         body = "\n\n".join(texts[i - 1] for i in wanted if texts[i - 1])
     sel = "toutes les pages" if len(wanted) == n and wanted == list(range(1, n + 1)) \
-        else f"pages {_ranges(wanted)}"
+        else f"page{'s' if len(wanted) > 1 else ''} {_ranges(wanted)}"
     info = f"{name} : {n} page(s), {sel}"
     if scanned or len(re.sub(r"\s", "", body)) < 20:
         info += (" ; peu ou pas de texte : PDF probablement scanné (images), "
