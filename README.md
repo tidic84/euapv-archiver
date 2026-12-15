@@ -273,6 +273,14 @@ via `mod_assign` quand ils ne sont pas joints à l'activité, quiz.
 `read_file` (texte des PDF, pptx, docx, odt/odp, pages, code) et `search_files`.
 Il ne fait que lire sur Moodle.
 
+PDF en texte brut : `pdf_to_text` renvoie le texte d'un PDF de cours (ou d'un PDF rangé
+dans un `.zip`, avec `member`), pages au choix (`pages` = `"3"`, `"2-5"`, `"1,4,7-9"`,
+`"10-"`), avec ou sans repères `--- page N ---` (`page_numbers`), par morceaux comme
+`read_file`. `save_pdf_text` écrit ce texte dans un `.txt` à côté du PDF
+(`cours.pdf` → `cours.pdf.txt`, `TP4.zip` + `sujet.pdf` → `TP4 - sujet.pdf.txt`) ; il ne
+remplace jamais un fichier qu'il n'a pas écrit lui-même, et `search_files` ne compte pas
+ce `.txt` en double. Pas d'OCR : un PDF scanné (images) ne donne pas de texte.
+
 Il donne aussi ton emploi du temps, celui de l'appli (mêmes liens iCal, matières masquées
 exclues, du lundi au vendredi) : `timetable` (une semaine, `week` = 0 pour celle-ci,
 1 pour la suivante…) et `upcoming_evaluations` (les contrôles, examens et oraux des

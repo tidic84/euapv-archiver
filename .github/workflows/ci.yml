@@ -75,6 +75,11 @@ jobs:
           with zipfile.ZipFile('/tmp/cours/IA/TP4.zip', 'w') as z:
               z.writestr('TP4/qlearning.py', 'Q = {}  # table Q')
               z.writestr('TP4/poids.bin', bytes(4096))"
+          # Un PDF de cours de 3 pages, pour pdf_to_text / save_pdf_text.
+          /usr/lib/agora/venv/bin/python -c "
+          import sys; sys.path.insert(0, '$GITHUB_WORKSPACE/tests')
+          from pdf_factory import make_pdf
+          make_pdf('/tmp/cours/IA/cours.pdf', [['Recherche A etoile'], ['Perceptron et poids'], ['Q-learning']])"
           /usr/lib/agora/venv/bin/python -u /usr/share/agora/mcp/moodle_mcp.py \
             --dest /tmp/cours --port 8765 > /tmp/mcp.log 2>&1 &
           for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.5; done
@@ -90,7 +95,7 @@ jobs:
             -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
             -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | tee /tmp/tools.json
           grep -q 'timetable' /tmp/tools.json && grep -q 'list_mails' /tmp/tools.json
-          for t in list_archive read_archive_file extract_archive local_path download_link read_binary; do
+          for t in list_archive read_archive_file extract_archive local_path download_link read_binary pdf_to_text save_pdf_text; do
             grep -q "\"$t\"" /tmp/tools.json || { echo "outil $t absent"; exit 1; }
           done
           call() {
@@ -112,11 +117,16 @@ jobs:
           curl -sf -o /tmp/poids.bin "$URL"
           cmp /tmp/poids.bin /tmp/cours/IA/TP4/TP4/poids.bin
           call read_binary '{"path":"IA/TP4.zip","member":"poids.bin"}' | grep -q 'next_offset'
+          # PDF -> texte brut : une page choisie, puis le .txt écrit à côté du PDF.
+          call pdf_to_text '{"path":"IA/cours.pdf","pages":"2"}' | tee /tmp/e.json
+          grep -q 'Perceptron et poids' /tmp/e.json && ! grep -q 'Q-learning' /tmp/e.json
+          call save_pdf_text '{"path":"IA/cours.pdf"}' | tee /tmp/f.json
+          grep -q 'Q-learning' /tmp/cours/IA/cours.pdf.txt
       - name: Tests Python du serveur MCP
         run: |
           cd "$GITHUB_WORKSPACE"
           # Le repli pypdf (sans pdfminer) n'est pas testé ici : le paquet installe pdfminer.
-          cd tests && /usr/lib/agora/venv/bin/python -m unittest -v test_archives test_timetable \
+          cd tests && /usr/lib/agora/venv/bin/python -m unittest -v test_archives test_timetable test_pdf_text \
             test_pdf_spaces.PdfSpaces.test_pdfminer_keeps_spaces
       - name: Mot de passe des mails relu par le MCP dans le trousseau
         run: |

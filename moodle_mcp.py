@@ -13,6 +13,8 @@ Outils exposés :
   list_files          fichiers déjà téléchargés
   read_file           texte d'un support (PDF, diapos, Word, pages, texte), par morceaux
   search_files        recherche d'un mot dans tous les supports
+  pdf_to_text         texte brut d'un PDF (ou d'un PDF dans un .zip), pages au choix
+  save_pdf_text       écrit ce texte brut dans un .txt à côté du PDF
   list_archive        contenu d'une archive .zip (noms, tailles, texte ou binaire)
   read_archive_file   texte d'un fichier rangé dans un .zip, sans tout extraire
   extract_archive     extrait un .zip sur le disque (pour copier/lancer les fichiers)
@@ -85,6 +87,9 @@ mcp = MCPServer(
         "Commence par list_files (ou sync_courses si rien n'est téléchargé), "
         "puis read_file pour lire un support. read_file renvoie le texte par morceaux : "
         "continue avec next_offset si besoin. search_files retrouve une notion. "
+        "pdf_to_text donne le texte brut d'un PDF (pages au choix, avec ou sans repères "
+        "de page, aussi pour un PDF rangé dans un .zip) et save_pdf_text l'écrit dans un "
+        "fichier .txt à côté du PDF. "
         "timetable donne l'emploi du temps de la semaine et upcoming_evaluations les "
         "prochaines évaluations, pour planifier les révisions. list_mails, search_mails et "
         "read_mail lisent la boîte mail de la fac (sans rien marquer comme lu). "
@@ -398,8 +403,9 @@ def search_files(query: str, course: str | None = None, max_results: int = 20) -
     if len(q) < 2:
         raise ValueError("Requête trop courte.")
     hits, skipped = [], 0
+    saved = _saved_index()  # .txt écrits par save_pdf_text : le PDF est déjà cherché
     for p, rel in iter_files(course):
-        if p.suffix.lower() not in DOC_EXT:
+        if p.suffix.lower() not in DOC_EXT or rel in saved:
             continue
         try:
             text = cached_text(p)
@@ -422,6 +428,176 @@ def search_files(query: str, course: str | None = None, max_results: int = 20) -
         return f"Aucun résultat pour « {query} »." + \
             (f" ({skipped} fichier(s) illisible(s))" if skipped else "")
     return "\n\n".join(hits)
+
+
+# --------------------------------------------------------------------------- PDF -> texte brut
+#
+# Même extraction que read_file (pdfminer, repli pypdf, cache), mais page par page :
+# on choisit les pages, on garde ou non les repères de page, et save_pdf_text écrit le
+# résultat dans un .txt à côté du PDF (que download_link peut ensuite envoyer ailleurs).
+
+_PAGE_RE = re.compile(r"^--- page (\d+) ---$", re.M)
+_SCAN_NOTE = "[Peu ou pas de texte : PDF probablement scanné (images).]"
+SAVED_TXT_INDEX = ".moodle-fetch-text/pdf-texte-ecrits.json"
+
+
+def _pdf_source(path, member=None):
+    """Chemin du PDF (fichier de cours ou PDF rangé dans un .zip) et son nom."""
+    if member:
+        zp = safe_path(path)
+        if not zipfile.is_zipfile(zp):
+            raise ValueError(f"{path} n'est pas une archive .zip : enlève member.")
+        with zipfile.ZipFile(zp) as z:
+            info = find_member(z, member)
+            if info.file_size > ZIP_MAX_DOC:
+                raise ValueError(f"{info.filename} fait {_human(info.file_size)} : trop gros "
+                                 "pour être lu ici : récupère-le avec download_link.")
+            src = materialize(zp, z, info)
+        name = Path(info.filename).name
+    else:
+        src = safe_path(path)
+        name = src.name
+    with open(src, "rb") as f:
+        head = f.read(1024)
+    if b"%PDF" not in head:
+        raise ValueError(f"{name} n'est pas un PDF. read_file lit les autres formats.")
+    return src, name
+
+
+def pdf_pages(p):
+    """Texte de chaque page (la page 1 en premier) et si le PDF semble scanné."""
+    text = cached_text(p)
+    scanned = _SCAN_NOTE in text
+    parts = _PAGE_RE.split(text.replace(_SCAN_NOTE, ""))
+    # parts = [avant, "1", texte de la page 1, "2", texte de la page 2, …]
+    return [parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)], scanned
+
+
+def parse_pages(spec, n):
+    """« 3 », « 2-5 », « 1,4,7-9 », « 10- » -> liste de numéros de page (1 = première)."""
+    if spec is None or not str(spec).strip():
+        return list(range(1, n + 1))
+    s = re.sub(r"\s*-\s*", "-", str(spec).strip().lower().replace("à", "-"))
+    out = []
+    for part in re.split(r"[,;\s]+", s):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d*)-(\d*)", part)
+        if m and (m[1] or m[2]):
+            a, b = int(m[1] or 1), int(m[2] or n)
+        elif part.isdigit():
+            a = b = int(part)
+        else:
+            raise ValueError(f"Pages « {spec} » incomprises. Exemples : \"3\", \"2-5\", "
+                             "\"1,4,7-9\", \"10-\".")
+        if a < 1 or a > b:
+            raise ValueError(f"Plage de pages « {part} » invalide.")
+        if a > n:
+            raise ValueError(f"Le PDF n'a que {n} page(s).")
+        out.extend(range(a, min(b, n) + 1))
+    return list(dict.fromkeys(out))
+
+
+def _ranges(nums):
+    """[1, 2, 3, 7] -> « 1-3, 7 »."""
+    out, start, prev = [], None, None
+    for x in nums + [None]:
+        if start is not None and x == prev + 1:
+            prev = x
+            continue
+        if start is not None:
+            out.append(str(start) if start == prev else f"{start}-{prev}")
+        start = prev = x
+    return ", ".join(out)
+
+
+def pdf_text(path, member=None, pages=None, page_numbers=True):
+    src, name = _pdf_source(path, member)
+    texts, scanned = pdf_pages(src)
+    n = len(texts)
+    if n == 0:
+        raise ValueError(f"{name} : aucune page lisible.")
+    wanted = parse_pages(pages, n)
+    if page_numbers:
+        body = "\n\n".join(f"--- page {i} ---\n{texts[i - 1]}" for i in wanted)
+    else:
+        body = "\n\n".join(texts[i - 1] for i in wanted if texts[i - 1])
+    sel = "toutes les pages" if len(wanted) == n and wanted == list(range(1, n + 1)) \
+        else f"pages {_ranges(wanted)}"
+    info = f"{name} : {n} page(s), {sel}"
+    if scanned or len(re.sub(r"\s", "", body)) < 20:
+        info += (" ; peu ou pas de texte : PDF probablement scanné (images), "
+                 "le texte n'est pas reconnu (pas d'OCR)")
+    return body, info, src, name, wanted, n
+
+
+def _saved_index():
+    f = ROOT / SAVED_TXT_INDEX
+    try:
+        return set(json.loads(f.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return set()
+
+
+def _remember_saved(rel):
+    idx = _saved_index() | {rel}
+    f = ROOT / SAVED_TXT_INDEX
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(sorted(idx), ensure_ascii=False), encoding="utf-8")
+
+
+@mcp.tool(annotations=READ)
+def pdf_to_text(path: str, member: str | None = None, pages: str | None = None,
+                page_numbers: bool = True, offset: int = 0, max_chars: int = 20000) -> str:
+    """Texte brut d'un PDF de cours, ou d'un PDF rangé dans un .zip, page par page.
+
+    path : chemin donné par list_files. member : un PDF dans l'archive .zip (vois
+    list_archive), ou rien. pages : pages voulues, par ex. "3", "2-5", "1,4,7-9" ou
+    "10-" ; par défaut tout le PDF. page_numbers=false enlève les repères
+    « --- page N --- » (pages séparées par une ligne vide). Texte par morceaux de
+    max_chars (40000 au plus) : rappelle avec offset=next_offset et les mêmes pages.
+    Un PDF scanné (images) ne donne pas de texte : pas d'OCR.
+    Pour en faire un fichier .txt, utilise save_pdf_text.
+    """
+    body, info, *_ = pdf_text(path, member, pages, page_numbers)
+    max_chars = max(1000, min(int(max_chars), 40000))
+    offset = max(0, int(offset))
+    chunk = body[offset:offset + max_chars]
+    end = offset + len(chunk)
+    tail = (f"\n\n[suite : next_offset={end}, total={len(body)} caractères]"
+            if end < len(body) else "\n\n[fin du texte]")
+    return f"[{info}]\n\n" + chunk + tail
+
+
+@mcp.tool(annotations=LOCAL_WRITE)
+def save_pdf_text(path: str, member: str | None = None, pages: str | None = None,
+                  page_numbers: bool = False) -> str:
+    """Écrit le texte brut d'un PDF dans un fichier .txt (UTF-8) à côté du PDF, sur le
+    PC du serveur : « cours.pdf » donne « cours.pdf.txt » ; un PDF rangé dans
+    « TP4.zip » donne « TP4 - sujet.pdf.txt » à côté de l'archive. Ne remplace qu'un
+    .txt écrit par cet outil (jamais un fichier venu de Moodle ou fait à la main).
+
+    path, member, pages : comme pdf_to_text. page_numbers : garder les repères
+    « --- page N --- » (non par défaut, pour un texte brut). Le fichier apparaît dans
+    list_files ; download_link l'envoie sur une autre machine.
+    """
+    body, info, src, name, wanted, n = pdf_text(path, member, pages, page_numbers)
+    folder = safe_path(path).parent
+    base = f"{Path(path).stem} - {name}" if member else name
+    if len(wanted) != n or wanted != list(range(1, n + 1)):
+        base += f" (pages {_ranges(wanted).replace(', ', ',')})"
+    out = folder / (base + ".txt")
+    rel = out.relative_to(ROOT).as_posix()
+    if out.exists() and rel not in _saved_index():
+        raise ValueError(f"{rel} existe déjà et n'a pas été écrit par cet outil : "
+                         "rien n'est remplacé.")
+    tmp = out.with_name(out.name + ".part")
+    tmp.write_text(body + "\n", encoding="utf-8")
+    tmp.replace(out)
+    _remember_saved(rel)
+    return (f"Texte écrit ({len(body)} caractères ; {info}).\n"
+            f"Fichier : {rel}\nChemin sur le PC du serveur : {out}\n"
+            "download_link donne un lien pour le récupérer ailleurs.")
 
 
 # --------------------------------------------------------------------------- archives .zip
